@@ -9,10 +9,11 @@ export default defineConfig({
     tailwindcss(), // Make sure this is here for Tailwind v4
     VitePWA({
       registerType: 'autoUpdate',
-      includeAssets: ['favicon.ico', 'apple-touch-icon.png', 'mask-icon.svg'],
       manifest: {
         name: 'BeanLink',
         short_name: 'BeanLink',
+        start_url: '/',
+        display: 'standalone',
         description: 'Agricultural Marketplace and Decision Support for Smallholder Bean Farmers',
         theme_color: '#2E7D32',
         background_color: '#ffffff',

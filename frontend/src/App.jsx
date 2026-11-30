@@ -1,10 +1,10 @@
 import React, { useState, useEffect, useMemo, useCallback } from "react";
 import {
-  Home, ShoppingBag, Sprout, Package, TrendingUp, ClipboardList, Receipt,
-  User, Search, Bell, Menu, X, ChevronRight, ChevronLeft,
-  MapPin, Calendar, CheckCircle2, Clock, AlertCircle, Plus,
+  ShoppingBag, Sprout, Package, TrendingUp, ClipboardList, Receipt,
+  Search, Menu, X, ChevronRight, ChevronLeft,
+  MapPin, CheckCircle2, Clock, AlertCircle, Plus,
   ArrowLeft, LogOut, Users, ShieldCheck, Flag, Leaf, Wheat,
-  Beaker, Tractor, ShieldAlert, PauseCircle, Trash2, Pencil, Info, ChevronDown, ChevronUp
+  Beaker, ShieldAlert, PauseCircle, Trash2, Info, ChevronDown, ChevronUp
 } from "lucide-react";
 import {
   LineChart, Line, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer,
@@ -14,7 +14,7 @@ import {
   getDashboardSummary, getDashboardActivity,
   getMyListings, getMarketplace, getListing,
   createListing, updateListingStatus, deleteListing,
-  getOrders, createOrder, updateOrderStatus,getOrderReview, createReview, getSellerRating,
+  getOrders, createOrder, getOrderReview, createReview, getSellerRating,
   getPrices, getLatestPrice,
   getProfile, updateProfile,
   getRecommendation,getRecommendationHistory,completeOnboarding,
@@ -36,13 +36,64 @@ import SectionHeading from "./components/SectionHeading";
 import HeroSlideshow from "./components/HeroSlideshow";
 import { ToastHost, useToast } from "./contexts/ToastContext";
 import PageSkeleton from "./components/PageSkeleton";
-import CountUp from "./components/CountUp";
 import EmptyState from "./components/EmptyState";
 import StatCard from "./components/StatCard";
 import Field from "./components/Field";
 import RecommendedInputCard from "./components/RecommendedInputCard";
 import NotificationBell from "./components/NotificationBell";
 import { GoogleLogin } from '@react-oauth/google';
+
+/* ============================================================================
+   SHARED HELPERS
+   ========================================================================== */
+
+// IDs can come back from the API as numbers or strings, so compare as strings.
+const sameId = (a, b) => a != null && b != null && String(a) === String(b);
+
+// A seller counts as verified only when the API says an admin verified them.
+// The backend should return the seller's users.is_verified on listings, e.g.
+//   SELECT l.*, u.full_name AS seller_name, u.is_verified AS seller_verified ...
+const isSellerVerified = (listing) =>
+  listing?.seller_verified === true || listing?.seller_is_verified === true;
+
+// The cart lives in localStorage so the Marketplace and detail pages share it.
+const cartKeyFor = (user) => (user?.user_id ? `beanlink_cart_${user.user_id}` : "beanlink_cart_guest");
+
+function readCart(user) {
+  try {
+    const items = JSON.parse(localStorage.getItem(cartKeyFor(user)) || "[]");
+    return Array.isArray(items) ? items : [];
+  } catch {
+    return [];
+  }
+}
+
+// Adds one unit (or `quantity` units) of a listing to the stored cart.
+// Returns false when it would exceed the stock available.
+function addToStoredCart(user, listing, quantity = 1) {
+  const cart = readCart(user);
+  const existing = cart.find((entry) => entry.listing_id === listing.listing_id);
+  const next = (existing?.cartQuantity || 0) + quantity;
+  if (next > Number(listing.quantity_available)) return false;
+  const updated = existing
+    ? cart.map((entry) => (entry.listing_id === listing.listing_id ? { ...listing, cartQuantity: next } : entry))
+    : [...cart, { ...listing, cartQuantity: quantity }];
+  try {
+    localStorage.setItem(cartKeyFor(user), JSON.stringify(updated));
+  } catch {
+    return false;
+  }
+  return true;
+}
+
+// Order statuses offered as filters on the Orders and Transactions pages.
+// Keep these in step with the status values the backend uses.
+const ORDER_STATUSES = ["Pending", "Confirmed", "Processing", "Completed", "Cancelled"];
+
+// Names of the varieties the model was trained on, for messages to farmers.
+const TRAINED_VARIETY_NAMES = BEAN_VARIETIES.map((v) => v.label);
+const listNames = (names) =>
+  names.length <= 1 ? names.join("") : `${names.slice(0, -1).join(", ")} and ${names[names.length - 1]}`;
 
 /* ============================================================================
    PAYMENT MODAL — phone input → STK push → poll → confirm
@@ -79,7 +130,18 @@ function PaymentModal({ open, listing, quantity, onClose, onSuccess, goto }) {
   const validatePhone = (v) => /^254\d{9}$/.test(v) || /^0\d{9}$/.test(v);
   const normalisePhone = (v) => (v.startsWith("0") ? `254${v.slice(1)}` : v);
 
+  const qty = Number(quantity);
+  const maxQty = Number(listing.quantity_available);
+
   const goToPhone = () => {
+    if (!Number.isFinite(qty) || qty <= 0) {
+      setError("Enter a quantity of at least 1.");
+      return;
+    }
+    if (Number.isFinite(maxQty) && qty > maxQty) {
+      setError(`Only ${maxQty} available. Reduce the quantity and try again.`);
+      return;
+    }
     if (method === "delivery" && !address.trim()) {
       setError("Please enter a delivery address.");
       return;
@@ -97,16 +159,21 @@ function PaymentModal({ open, listing, quantity, onClose, onSuccess, goto }) {
     setStage("pushing");
 
     try {
-      // 1. Create the order
-      const order = await createOrder(listing.listing_id, Number(quantity));
-      const txnId = order.order?.txn_id || order.txn_id;
-      setOrderId(txnId);
+      // 1. Create the order — only once. "Try again" after a failed or
+      //    cancelled payment reuses the same order instead of creating a
+      //    duplicate pending order each time.
+      let txnId = orderId;
+      if (!txnId) {
+        const order = await createOrder(listing.listing_id, qty);
+        txnId = order.order?.txn_id || order.txn_id;
+        setOrderId(txnId);
+      }
 
-      // 2. Persist fulfillment choice
+      // 2. Persist fulfillment choice (the buyer may have changed it on retry)
       await setFulfillment(txnId, {
         method,
-        address: method === "delivery" ? address : null,
-        landmark: method === "delivery" ? landmark : null,
+        address: method === "delivery" ? address.trim() : null,
+        landmark: method === "delivery" ? landmark.trim() || null : null,
       });
 
       // 3. STK push
@@ -266,7 +333,7 @@ function PaymentModal({ open, listing, quantity, onClose, onSuccess, goto }) {
                    style={{ background: "var(--surface-alt)", color: "var(--text-muted)" }}>
                 Total:{" "}
                 <strong style={{ color: "var(--text)" }}>
-                  {fmtKES(Number(listing.price_per_unit) * Number(quantity))}
+                  {fmtKES(Number(listing.price_per_unit) * qty)}
                 </strong>
               </div>
             </div>
@@ -284,7 +351,7 @@ function PaymentModal({ open, listing, quantity, onClose, onSuccess, goto }) {
               <p>Check your phone. Enter your M-Pesa PIN on the prompt that just appeared.</p>
               <div className="flex items-center gap-2 text-xs">
                 <div className="w-2 h-2 rounded-full" style={{ background: "var(--amber)" }} />
-                <span>Waiting for confirmation… this can take up to 30 seconds.</span>
+                <span>Waiting for confirmation… this can take up to a minute.</span>
               </div>
             </div>
           )}
@@ -511,16 +578,12 @@ function FAQPage({ goto, goLogin, goRegister, isAuthenticated = false ,guest = f
       questions: [
         {
           q: "When is the best time to plant beans in Kenya?",
-          a: "Beans are best planted at the onset of the rains. For the Long Rains (March-May), plant in mid-to-late March. For the Short Rains (October-December), plant in mid-October. Ensure the soil is well-drained and has adequate moisture before planting."
+          a: "Beans are traditionally planted at the onset of the rains: Long Rains (March-May) and Short Rains (October-December). However, due to climate variability, farmers should verify actual soil moisture and local weather forecasts before planting, as rainfall patterns are increasingly unpredictable."
         },
         {
           q: "What is the recommended spacing for beans?",
           a: "For most bean varieties in Kenya, a spacing of 50 cm between rows and 10-15 cm between plants is recommended. This gives a plant population of roughly 200,000 to 250,000 plants per hectare. Plant 2 seeds per hole to ensure good germination, then thin to 1 plant."
         },
-            {
-      q: "When is the best time to plant beans in Kenya?",
-      a: "Beans are traditionally planted at the onset of the rains: Long Rains (March-May) and Short Rains (October-December). However, due to climate variability, farmers should verify actual soil moisture and local weather forecasts before planting, as rainfall patterns are increasingly unpredictable."
-    },
         {
           q: "How deep should I plant my bean seeds?",
           a: "Plant seeds at a depth of 2.5 to 5 cm. Deeper planting can lead to poor emergence, especially in heavy soils. Ensure good soil contact with the seed for optimal moisture absorption."
@@ -894,12 +957,12 @@ const loadOrders = async () => (await getOrders()).orders;
           
                <NotificationBell user={user} loadOrders={loadOrders} goto={goto} />
             
-          <div className="ml-auto flex min-w-0 items-center gap-90">
+          <div className="ml-auto flex min-w-0 items-center gap-3">
             <button type="button" className="flex min-w-0 items-center gap-2" onClick={() => goto("profile")}>
               <span className="w-8 h-8 shrink-0 rounded-full flex items-center justify-center text-xs font-bold" style={{ background: "var(--primary-soft)", color: "var(--primary-dark)" }}>
                 {user.full_name.split(" ").map((p) => p[0]).join("").slice(0, 2)}
               </span>
-              <span className="truncate text-sm font-medium" tile={user.full_name}>{user.full_name}</span>
+              <span className="truncate text-sm font-medium" title={user.full_name}>{user.full_name}</span>
             </button>
             <Button type="button" size="sm" variant="secondary" icon={LogOut} className="shrink-0"
               onClick={handleLogout} aria-label="Log out" title="Log out">
@@ -907,7 +970,7 @@ const loadOrders = async () => (await getOrders()).orders;
             </Button>
           </div>
         </header>
-        <main className="flex-1 p-4 md:p-f7 pb-20 md:pb-7">{children}</main>
+        <main className="flex-1 p-4 md:p-7 pb-20 md:pb-7">{children}</main>
       </div>
 
       <nav className="md:hidden fixed bottom-0 left-0 right-0 border-t flex z-20" style={{ borderColor: "var(--border)", background: "var(--surface)" }}>
@@ -1144,7 +1207,7 @@ function BuyerDashboard({ goto, user }) {
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 mb-7">
         <StatCard label="Open Orders" value={summary?.openOrders ?? 0} icon={ClipboardList} />
         <StatCard label="Completed Orders" value={summary?.completedOrders ?? 0} icon={CheckCircle2} />
-        <StatCard label="Saved Listings" value={0} icon={Wheat} />
+        <StatCard label="Items in Cart" value={readCart(user).reduce((n, i) => n + (Number(i.cartQuantity) || 0), 0)} icon={ShoppingBag} />
         <StatCard label="Total Spent" value={fmtKES(summary?.totalSpent ?? 0)} icon={Receipt} />
       </div>
       <div className="grid lg:grid-cols-3 gap-5">
@@ -1247,6 +1310,7 @@ function SupplierDashboard({ goto, user }) {
 function InputRecommendation({ goto, result, setResult }) {
   const { open } = useModal();
   const [loading, setLoading] = useState(false);
+  const [waking, setWaking] = useState(false);
   const [marketplaceListings, setMarketplaceListings] = useState([]);
   const [history, setHistory] = useState([]);
   const [historyLoading, setHistoryLoading] = useState(true);
@@ -1313,28 +1377,42 @@ function InputRecommendation({ goto, result, setResult }) {
   const submit = async () => {
     if (isUnsupported) return; 
     
+    const payload = {
+      variety: form.beanVariety,
+      season: form.season,
+      locality: form.locality || null,
+      challenge: form.challenge || null,
+      // Only send soil data if they checked the box and entered values
+      ph: form.hasSoilTest && form.ph ? Number(form.ph) : null,
+      tot_carbon: form.hasSoilTest && form.tot_carbon ? Number(form.tot_carbon) : null,
+    };
+
     setLoading(true);
+    setWaking(false);
     try {
-      const data = await getRecommendation({
-        variety: form.beanVariety,
-        season: form.season,
-        locality: form.locality || null,
-        challenge: form.challenge || null,
-        // Only send soil data if they checked the box and entered values
-        ph: form.hasSoilTest && form.ph ? Number(form.ph) : null,
-        tot_carbon: form.hasSoilTest && form.tot_carbon ? Number(form.tot_carbon) : null,
-      });
+      let data;
+      try {
+        data = await getRecommendation(payload);
+      } catch {
+        // The ML service sleeps when idle on the free hosting plan, so the
+        // first request after a quiet spell can fail while it starts up.
+        // Wait for it to wake, then try once more before showing an error.
+        setWaking(true);
+        await new Promise((resolve) => setTimeout(resolve, 10000));
+        data = await getRecommendation(payload);
+      }
       setResult(data);
-      refreshHistory(); 
+      refreshHistory();
     } catch (err) {
       open({
         tone: "error",
         title: "Recommendation failed",
-        body: err.message || "The recommendation service is unavailable.",
+        body: err.message || "The recommendation service is unavailable. Please try again in a minute.",
         confirmLabel: "Close",
       });
     } finally {
       setLoading(false);
+      setWaking(false);
     }
   };
 
@@ -1451,8 +1529,12 @@ function InputRecommendation({ goto, result, setResult }) {
       <div className="max-w-2xl mx-auto py-4">
         <SectionHeading
           eyebrow="Input Advisory"
-          title="Running trial comparison..."
-          subtitle="Analyzing historical field trials to find your best input package."
+          title={waking ? "Starting the recommendation service..." : "Running trial comparison..."}
+          subtitle={
+            waking
+              ? "The service was idle and is waking up. This can take up to a minute."
+              : "Analyzing historical field trials to find your best input package."
+          }
         />
         <div className="agri-card p-8 space-y-6 mt-8 shadow-sm">
           <div className="agri-skel h-8 w-1/3" />
@@ -1563,6 +1645,9 @@ function InputRecommendation({ goto, result, setResult }) {
             {/* CORRECTED: Removed the false hardcoded claim */}
             <p className="text-sm mb-4 font-medium" style={{ color: "var(--text)" }}>
               The model ranked these inputs highest for the selected variety and historical season. Its suitability for your specific field has not been established.
+            </p>
+            <p className="text-xs" style={{ color: "var(--text-muted)" }}>
+              Each bar shows how strongly a factor influenced this ranking, relative to the strongest factor (100%).
             </p>
  
             <div className="space-y-4 mt-6">
@@ -1728,7 +1813,7 @@ function InputRecommendation({ goto, result, setResult }) {
                   We don't have research on this variety yet
                 </h4>
                 <p className="text-sm mb-4" style={{ color: "var(--amber)" }}>
-                  Our advice is currently based on past research for Rosecoco, Wairimu, and Mwitemania beans. Because we don't have trial data for this variety, we cannot give you a reliable recommendation for it.
+                  Our advice is currently based on past field trials for {listNames(TRAINED_VARIETY_NAMES)} beans. Because we don't have trial data for this variety, we cannot give you a reliable recommendation for it.
                 </p>
                 <div className="flex flex-wrap gap-3">
                   <Button size="sm" onClick={() => goto("marketplace")}>Browse available seeds</Button>
@@ -1849,527 +1934,17 @@ function isOwnListing(listing, user) {
   return user?.user_id != null && String(listing.seller_id) === String(user.user_id);
 }
 
-function Marketplace({ goto, guest = false, initialSearch = "", initialCategory = "all", fromRecommendation, user }) {
-  const canPurchase = user?.role !== "admin";
-  const { push } = useToast();
-  const { confirm } = useModal();
-  
-  // Marketplace states
-  const [category, setCategory] = useState(initialCategory);
-  const [county, setCounty] = useState("all");
-  const [variety, setVariety] = useState("all");
-  const [sort, setSort] = useState("recent");
-  const [listings, setListings] = useState([]);
-  const [loading, setLoading] = useState(true);
-const [search, setSearch] = useState(initialSearch || "");
-  // Cart state
-  const cartKey = guest ? "beanlink_cart_guest" : `beanlink_cart_${user?.user_id}`;
-
-  const [cart, setCart] = useState(() => {
-    try {
-      const raw = localStorage.getItem(cartKey);
-      const items = raw ? JSON.parse(raw) : [];
-      return Array.isArray(items) ? items.filter((item) => !isOwnListing(item, user)) : [];
-    } catch {
-      return [];
-    }
-  });
-
-  // Save to the user-specific key whenever cart changes
-  useEffect(() => {
-    try {
-      localStorage.setItem(cartKey, JSON.stringify(cart));
-    } catch {
-      // storage unavailable
-    }
-  }, [cart, cartKey]);
-  const [isCartOpen, setIsCartOpen] = useState(false);
-  const [checkoutItem, setCheckoutItem] = useState(null);
-  const [checkoutQty, setCheckoutQty] = useState(1);
-  const [paymentOpen, setPaymentOpen] = useState(false);
-
-  useEffect(() => {
-    if (category !== "produce" && category !== "all") setVariety("all");
-  }, [category]);
-useEffect(() => {
-  setSearch(initialSearch);
-  setCategory(initialCategory);
-}, [initialSearch, initialCategory]);
-  useEffect(() => {
-    let cancelled = false;
-    setLoading(true);
-    (async () => {
-      try {
-        const params = {};
-        if (category !== "all") params.category = category;
-        if (county !== "all") params.county = county;
-        if (variety !== "all") params.variety = variety;
-        if (sort !== "recent") params.sort = sort;
-        const data = await getMarketplace(params);
-        if (!cancelled) setListings((data.listings || []).filter((item) => !isOwnListing(item, user)));
-      } catch (err) {
-        push(err.message || "Failed to load marketplace", "red");
-      } finally {
-        if (!cancelled) setLoading(false);
-      }
-    })();
-    return () => { cancelled = true; };
-  }, [category, county, variety, sort, push, user]);
-
-  const showProduceFilters = category === "produce" || category === "all";
-  const counties = ["all", ...new Set(listings.map((p) => p.location).filter(Boolean))];
-const visibleListings = React.useMemo(() => {
-  if (!search || search === "") return listings;
-  const q = search.toLowerCase();
-  return listings.filter((l) =>
-    `${l.title || ""} ${l.description || ""}`.toLowerCase().includes(q)
-  );
-}, [listings, search]);
-  // Cart functions
-  const addToCart = async (item) => {
-    if (isOwnListing(item, user)) {
-      push("You can’t buy your own listing.", "amber");
-      return;
-    }
-    if (guest) {
-      const ok = await confirm({
-        tone: "info",
-        title: "Log in to purchase",
-        body: "You can browse freely, but you need an account to place orders on BeanLink.",
-        confirmLabel: "Log in",
-        cancelLabel: "Keep browsing",
-      });
-      if (ok) goto("login");
-      return;
-    }
-
-    setCart((prevCart) => {
-      const existingIndex = prevCart.findIndex((i) => i.listing_id === item.listing_id);
-      if (existingIndex > -1) {
-        const updated = [...prevCart];
-        const maxAvail = Number(item.quantity_available);
-        const newQty = updated[existingIndex].cartQuantity + 1;
-        if (newQty > maxAvail) {
-          push(`Maximum available stock reached (${maxAvail})`, "amber");
-          return prevCart;
-        }
-        updated[existingIndex].cartQuantity = newQty;
-        return updated;
-      }
-      return [...prevCart, { ...item, cartQuantity: 1 }];
-    });
-
-    push(`${item.title || beanLabel(item.variety)} added to cart`, "green");
-  };
-
-  const updateCartQuantity = (id, delta) => {
-    setCart((prevCart) =>
-      prevCart
-        .map((item) => {
-          if (item.listing_id === id) {
-            const maxAvail = Number(item.quantity_available);
-            const target = item.cartQuantity + delta;
-            if (target > maxAvail) {
-              push(`Maximum available stock reached (${maxAvail})`, "amber");
-              return item;
-            }
-            return { ...item, cartQuantity: target };
-          }
-          return item;
-        })
-        .filter((item) => item.cartQuantity > 0)
-    );
-  };
-
- const removeFromCart = (id, { silent = false } = {}) => {
-  setCart((prevCart) => prevCart.filter((i) => i.listing_id !== id));
-  if (!silent) {
-    push("Item removed from cart", "amber");
-  }
-};
-
-  const cartTotalCount = cart.reduce((acc, item) => acc + item.cartQuantity, 0);
-  const cartTotalPrice = cart.reduce(
-    (acc, item) => acc + Number(item.price_per_unit) * item.cartQuantity,
-    0
-  );
-
-  const startCheckout = (item) => {
-    if (isOwnListing(item, user)) {
-      push("You can’t buy your own listing.", "amber");
-      return;
-    }
-    setCheckoutItem(item);
-    setCheckoutQty(item.cartQuantity);
-    setIsCartOpen(false);
-    setPaymentOpen(true);
-  };
-
-  return (
-    <div className="relative">
-      {fromRecommendation && (
-        <button
-          type="button"
-          onClick={() => goto("recommendation")}
-          className="agri-btn agri-btn-ghost agri-btn-sm mb-3"
-        >
-          <ArrowLeft size={15} aria-hidden="true" /> Back to recommendation
-        </button>
-      )}
-      <div className="flex items-start justify-between gap-3">
-        <SectionHeading
-          title="Marketplace"
-          subtitle="Browse bean produce and farm inputs from farmers and suppliers."
-        />
-{canPurchase && (
-        <button
-          onClick={() => setIsCartOpen(true)}
-          className="agri-btn agri-btn-secondary relative shrink-0"
-          aria-label="View Cart"
-        >
-          <ShoppingBag size={18} />
-          <span className="hidden sm:inline">Cart</span>
-          {cartTotalCount > 0 && (
-            <span
-              className="mono text-xs font-bold px-1.5 py-0.5 rounded-full"
-              style={{ background: "var(--red)", color: "#fff", marginLeft: 4 }}
-            >
-              {cartTotalCount}
-            </span>
-          )}
-        </button>
-        )}
-      </div>
-
-      {/* Category Chips */}
-      <div className="flex flex-wrap gap-2 mb-4">
-        {CATEGORY_FILTERS.map((c) => {
-          const active = category === c.id;
-          return (
-            <button
-              key={c.id}
-              aria-pressed={active}
-              onClick={() => { setCategory(c.id); setSearch(""); }}
-              className="agri-btn agri-btn-sm"
-              style={{
-                background: active ? "var(--primary)" : "var(--surface)",
-                color: active ? "#fff" : "var(--text)",
-                border: "1px solid var(--border-strong)",
-              }}
-            >
-              <c.icon size={13} /> {c.label}
-            </button>
-          );
-        })}
-      </div>
-
-      {/* Filters */}
-      <div className="agri-card p-4 mb-5 grid sm:grid-cols-3 gap-3">
-        <Field label="County">
-          <select className="agri-select" value={county} onChange={(e) => setCounty(e.target.value)}>
-            {counties.map((v) => (
-              <option key={v} value={v}>{v === "all" ? "All counties" : v}</option>
-            ))}
-          </select>
-        </Field>
-
-        {showProduceFilters && (
-          <Field label="Bean variety" hint={category === "all" ? "Applies to produce listings only" : undefined}>
-            <select className="agri-select" value={variety} onChange={(e) => setVariety(e.target.value)}>
-              <option value="all">All varieties</option>
-              {BEAN_VARIETIES.map((v) => (
-                <option key={v.value} value={v.value}>{v.label} · {v.code}</option>
-              ))}
-            </select>
-          </Field>
-        )}
-
-        <Field label="Sort by">
-          <select className="agri-select" value={sort} onChange={(e) => setSort(e.target.value)}>
-            <option value="recent">Most recent</option>
-            <option value="price-low">Price: low to high</option>
-            <option value="price-high">Price: high to low</option>
-            <option value="quantity">Quantity available</option>
-          </select>
-        </Field>
-      </div>
-
-      {search && (
-        <div className="agri-card mb-4 flex flex-wrap items-center justify-between gap-2 p-3 text-sm"
-          style={{ background: "var(--primary-soft)", borderColor: "var(--primary-soft-border)" }}>
-          <span>Looking for <strong>{search}</strong></span>
-          <button type="button" className="agri-btn agri-btn-ghost agri-btn-sm"
-            onClick={() => setSearch("")}>
-            <X size={14} aria-hidden="true" /> Clear search
-          </button>
-        </div>
-      )}
-
-    {/* Listings Grid */}
-{loading ? (
-  <PageSkeleton rows={6} />
-) : visibleListings.length === 0 ? (
-  search ? (
-    <EmptyState
-      icon={Package}
-      title={`No listings for "${search}"`}
-      body="This input isn't currently on the marketplace. Ask for it at your local agrovet using the recommended name."
-      action={
-        <Button variant="secondary" onClick={() => { setSearch(""); setCategory("all"); setCounty("all"); setVariety("all"); }}>
-          Browse all listings
-        </Button>
-      }
-    />
-  ) : (
-    <EmptyState
-      icon={ShoppingBag}
-      title="No listings match these filters"
-      body="Try a different category or county, or check back later."
-    />
-  )
-) : (
-  <>
-    <div className="grid sm:grid-cols-2 lg:grid-cols-3 gap-4">
-      {visibleListings.map((p) => {
-        const isProduce = p.category === "produce";
-        const listingCategory = CATEGORY_FILTERS.find((c) => c.id === p.category);
-        const ListingIcon = listingCategory?.icon || Package;
-        return (
-          <div key={p.listing_id} className="agri-card p-4 flex flex-col">
-            <div
-              className="w-full h-28 rounded mb-3 flex items-center justify-center"
-              style={{ background: "var(--surface-alt)" }}
-            >
-              <ListingIcon size={30} color="var(--primary)" aria-hidden="true" />
-            </div>
-
-            <div className="mb-1">
-              {listingCategory && (
-                <div
-                  className="text-[10px] font-bold uppercase tracking-wider mb-1"
-                  style={{ color: "var(--primary)" }}
-                >
-                  {listingCategory.label}
-                </div>
-              )}
-              <div className="font-semibold text-sm">
-                {isProduce ? `${beanShort(p.variety)} Beans` : p.title}
-              </div>
-            </div>
-
-            <div
-              className="text-xs mb-2 flex items-center gap-1"
-              style={{ color: "var(--text-muted)" }}
-            >
-              <MapPin size={11} /> {p.location || p.seller_county || "—"}
-            </div>
-
-            <div className="mb-3">
-              {p.seller_name ? (
-                <Badge tone="green" icon={ShieldCheck}>{p.seller_name}</Badge>
-              ) : (
-                <Badge tone="gray">Seller</Badge>
-              )}
-            </div>
-
-            <div className="flex items-center justify-between mb-3">
-              <div className="mono font-bold">
-                {fmtKES(p.price_per_unit)}
-                <span className="text-xs font-normal" style={{ color: "var(--text-faint)" }}>
-                  /{isProduce ? "kg" : "unit"}
-                </span>
-              </div>
-              <Badge tone={Number(p.quantity_available) > 0 ? "green" : "red"}>
-                {Number(p.quantity_available) > 0
-                  ? `${Number(p.quantity_available)} ${isProduce ? "kg" : "in stock"}`
-                  : "Out of Stock"}
-              </Badge>
-            </div>
-
-            <div className="mt-auto flex gap-2">
-              <Button
-                variant="secondary"
-                size="sm"
-                className="agri-btn-block"
-                onClick={() => goto(isProduce ? "produce-detail" : "input-detail", p)}
-              >
-                View Details
-              </Button>
-{canPurchase && (
-              <Button
-                size="sm"
-                className="agri-btn-block"
-                disabled={Number(p.quantity_available) <= 0}
-                onClick={() => addToCart(p)}
-              >
-                Add to Cart
-              </Button>
-        )}
-            </div>
-          </div>
-        );
-      })}
-    </div>
-  </>
-)}
-
-      {/* Slide-out Cart Drawer Overlay */}
-      {canPurchase && isCartOpen && (
-        <div className="fixed inset-0 z-50 flex justify-end" style={{ background: "rgba(15, 25, 18, 0.5)" }}>
-          <div
-            className="w-full max-w-md h-full flex flex-col p-5 shadow-2xl"
-            style={{ background: "var(--surface)", borderLeft: "1px solid var(--border-strong)" }}
-          >
-            <div className="flex items-center justify-between pb-4 border-b" style={{ borderColor: "var(--border)" }}>
-              <div className="flex items-center gap-2 font-bold text-lg">
-                <ShoppingBag size={20} style={{ color: "var(--primary)" }} /> My Cart ({cartTotalCount})
-              </div>
-              <button onClick={() => setIsCartOpen(false)} aria-label="Close cart">
-                <X size={20} />
-              </button>
-            </div>
-
-            <div className="flex-1 overflow-y-auto py-4 space-y-3 agri-scroll">
-              {cart.length === 0 ? (
-                <div className="text-center py-12 text-sm" style={{ color: "var(--text-muted)" }}>
-                  <Package size={36} className="mx-auto mb-2 opacity-40" />
-                  Your cart is empty.
-                </div>
-              ) : (
-                cart.map((item) => (
-                  <div
-                    key={item.listing_id}
-                    className="p-3 border rounded flex items-center justify-between gap-3"
-                    style={{ borderColor: "var(--border)", background: "#FBFBF8" }}
-                  >
-                    <div className="min-w-0 flex-1">
-                      <div className="font-semibold text-sm truncate">
-                        {item.category === "produce" ? `${beanShort(item.variety)} Beans` : item.title}
-                      </div>
-                      <div className="text-xs mono" style={{ color: "var(--text-muted)" }}>
-                        {fmtKES(item.price_per_unit)} each
-                      </div>
-                    </div>
-
-                    <div className="flex items-center gap-2">
-                      <button
-                        onClick={() => updateCartQuantity(item.listing_id, -1)}
-                        className="w-6 h-6 rounded flex items-center justify-center border font-bold text-sm"
-                        style={{ borderColor: "var(--border-strong)" }}
-                      >
-                        -
-                      </button>
-                      <span className="mono text-sm font-semibold">{item.cartQuantity}</span>
-                      <button
-                        onClick={() => updateCartQuantity(item.listing_id, 1)}
-                        className="w-6 h-6 rounded flex items-center justify-center border font-bold text-sm"
-                        style={{ borderColor: "var(--border-strong)" }}
-                      >
-                        +
-                      </button>
-                    </div>
-
-                    <div className="text-right shrink-0">
-                      <div className="mono font-bold text-sm">
-                        {fmtKES(Number(item.price_per_unit) * item.cartQuantity)}
-                      </div>
-                      <button
-                        onClick={() => removeFromCart(item.listing_id)}
-                        className="text-xs hover:underline mt-1"
-                        style={{ color: "var(--red)" }}
-                      >
-                        Remove
-                      </button>
-                    </div>
-                  </div>
-                ))
-              )}
-            </div>
-
-            {cart.length > 0 && (
-              <div className="pt-4 border-t space-y-3" style={{ borderColor: "var(--border)" }}>
-                <div className="flex items-center justify-between text-base font-bold">
-                  <span>Total</span>
-                  <span className="mono">{fmtKES(cartTotalPrice)}</span>
-                </div>
-                <div className="space-y-2">
-                  {cart.map((item) => (
-                    <Button
-                      key={item.listing_id}
-                      className="agri-btn-block"
-                      size="sm"
-                      onClick={() => startCheckout(item)}
-                    >
-                      Pay {fmtKES(Number(item.price_per_unit) * item.cartQuantity)} for{" "}
-                      {item.category === "produce" ? `${beanShort(item.variety)} Beans` : item.title}
-                    </Button>
-                  ))}
-                </div>
-              </div>
-            )}
-          </div>
-        </div>
-      )}
-
-      {/* Payment Modal Triggered from Cart */}
-            {canPurchase && checkoutItem && (
-        <PaymentModal
-          open={paymentOpen}
-          listing={checkoutItem}
-          quantity={checkoutQty}
-          goto={goto}
-          onClose={() => setPaymentOpen(false)}
-          onSuccess={() => {
-            // 1. Remove the item from the cart state
-            setCart((prevCart) => prevCart.filter((i) => i.listing_id !== checkoutItem.listing_id));
-            
-            // 2. Clear the checkout selection
-            setCheckoutItem(null);
-            setPaymentOpen(false);
-            
-            // 3. Notify the user and navigate
-            push("Payment completed!", "green");
-            goto("orders");
-          }}
-        />
-      )}
-    </div>
-  );
-}
-
 function InputDetail({ item, goto, guest = false, user, backToMarketplace }) {
   const canPurchase = user?.role !== "admin";
   const { push } = useToast();
-  const { open, confirm } = useModal();
+  const { confirm } = useModal();
   const [fresh, setFresh] = useState(item);
   const [loading, setLoading] = useState(!item);
   const [quantity, setQuantity] = useState(1);
   const [paymentOpen, setPaymentOpen] = useState(false);
- const [sellerRating, setSellerRating] = useState(null); 
-   useEffect(() => {
-    if (!item?.listing_id) return;
-    let cancelled = false;
-    setLoading(true);
-    (async () => {
-      try {
-        const data = await getListing(item.listing_id);
-        if (!cancelled) {
-          setFresh(data.listing);
-          
-          // Fetch the rating for this seller
-          if (data.listing.seller_id) {
-            const ratingData = await getSellerRating(data.listing.seller_id);
-            setSellerRating(ratingData);
-          }
-        }
-      } catch (err) {
-        push(err.message || "Failed to load listing", "red");
-      } finally {
-        if (!cancelled) setLoading(false);
-      }
-    })();
-    return () => { cancelled = true; };
-  }, [item?.listing_id, push]);
+  const [sellerRating, setSellerRating] = useState(null);
+
+  // Load the latest listing details, then the seller's rating.
   useEffect(() => {
     if (!item?.listing_id) return;
     let cancelled = false;
@@ -2377,7 +1952,18 @@ function InputDetail({ item, goto, guest = false, user, backToMarketplace }) {
     (async () => {
       try {
         const data = await getListing(item.listing_id);
-        if (!cancelled) setFresh(data.listing);
+        if (cancelled) return;
+        setFresh(data.listing);
+        setLoading(false);
+
+        if (data.listing?.seller_id) {
+          try {
+            const ratingData = await getSellerRating(data.listing.seller_id);
+            if (!cancelled) setSellerRating(ratingData);
+          } catch {
+            // A missing rating should not block the page.
+          }
+        }
       } catch (err) {
         push(err.message || "Failed to load listing", "red");
       } finally {
@@ -2412,6 +1998,16 @@ function InputDetail({ item, goto, guest = false, user, backToMarketplace }) {
 
   const addToCart = async () => {
     if (!(await requireAuth())) return;
+    const qty = Number(quantity);
+    if (!Number.isFinite(qty) || qty <= 0) {
+      push("Enter a quantity of at least 1", "amber");
+      return;
+    }
+    // Saved to the same cart the Marketplace page shows.
+    if (!addToStoredCart(user, fresh, qty)) {
+      push(`Only ${Number(fresh.quantity_available)} available`, "amber");
+      return;
+    }
     push(`${fresh.title} added to cart`, "green");
   };
 
@@ -2445,7 +2041,7 @@ function InputDetail({ item, goto, guest = false, user, backToMarketplace }) {
 
         <h2 className="text-xl font-bold mb-2">{fresh.title}</h2>
         <p className="text-sm mb-4" style={{ color: "var(--text-muted)" }}>
-          {fresh.description || `Quality-checked ${fresh.title.toLowerCase()}, sourced from a registered agro-dealer.`}
+          {fresh.description || "The seller has not added a description yet."}
         </p>
 
         <div className="grid grid-cols-2 gap-4 mb-5 text-sm">
@@ -2455,9 +2051,9 @@ function InputDetail({ item, goto, guest = false, user, backToMarketplace }) {
           </div>
           <div>
             <div className="text-xs mb-1" style={{ color: "var(--text-faint)" }}>Verification</div>
-            {fresh.seller_name
+            {isSellerVerified(fresh)
               ? <Badge tone="green" icon={ShieldCheck}>Verified Seller</Badge>
-              : <Badge tone="gray">Unverified</Badge>}
+              : <Badge tone="gray">Not yet verified</Badge>}
           </div>
            <div>
             <div className="text-xs mb-1" style={{ color: "var(--text-faint)" }}>Seller Rating</div>
@@ -2550,7 +2146,7 @@ function InputDetail({ item, goto, guest = false, user, backToMarketplace }) {
 function ProduceDetail({ item, goto, guest = false, user, backToMarketplace }) {
   const canPurchase = user?.role !== "admin";
   const { push } = useToast();
-  const { open, confirm } = useModal();
+  const { confirm } = useModal();
   const [fresh, setFresh] = useState(item);
   const [loading, setLoading] = useState(!item);
   const [quantity, setQuantity] = useState(1);
@@ -2654,7 +2250,7 @@ function ProduceDetail({ item, goto, guest = false, user, backToMarketplace }) {
           </div>
         </div>
 
-        {fresh.seller_name && (
+        {isSellerVerified(fresh) && (
           <div
             className="p-3 rounded mb-5 text-sm flex items-center gap-2"
             style={{
@@ -2741,8 +2337,8 @@ function OrderDetail({ orderId, goto, user }) {
 
   useEffect(() => { load(); }, [load]);
 
-  const isBuyer = order?.buyer_id === user.user_id;
-  const isSeller = order?.seller_id === user.user_id;
+  const isBuyer = sameId(order?.buyer_id, user.user_id);
+  const isSeller = sameId(order?.seller_id, user.user_id);
 
   // Check if this order has already been reviewed by the buyer
   useEffect(() => {
@@ -2793,19 +2389,33 @@ function OrderDetail({ orderId, goto, user }) {
     }
   };
 
+  // Pickup: the seller enters the code the buyer shows them at collection.
+  // Delivery: the buyer confirms once the goods have arrived.
   const confirmReceipt = async () => {
+    const isPickup = order.fulfillment_method === "pickup";
+    if (!isPickup) {
+      const ok = await confirm({
+        tone: "info",
+        title: "Confirm you received this order?",
+        body: "Only confirm once the goods have arrived. This completes the order.",
+        confirmLabel: "Yes, I received it",
+        cancelLabel: "Not yet",
+      });
+      if (!ok) return;
+    }
     setWorking(true);
     try {
-      await buyerConfirm(order.txn_id, order.fulfillment_method === "pickup" ? pickupInput : null);
+      await buyerConfirm(order.txn_id, isPickup ? pickupInput.trim() : null);
+      setPickupInput("");
       open({
         tone: "success",
-        title: "Receipt confirmed",
+        title: isPickup ? "Handover confirmed" : "Delivery confirmed",
         body: "Order marked as delivered. Thank you for using BeanLink.",
         confirmLabel: "Done",
       });
       load();
     } catch (err) {
-      push(err.message || "Failed to confirm receipt", "red");
+      push(err.message || (isPickup ? "That pickup code is not correct" : "Failed to confirm delivery"), "red");
     } finally {
       setWorking(false);
     }
@@ -2918,7 +2528,7 @@ function OrderDetail({ orderId, goto, user }) {
             {isBuyer ? order.seller_name : order.buyer_name}
           </div>
           <div className="mono text-xs" style={{ color: "var(--text-muted)" }}>
-            {isBuyer ? order.seller_phone : order.buyer_phone || "—"}
+            {(isBuyer ? order.seller_phone : order.buyer_phone) || "—"}
           </div>
         </div>
 
@@ -2988,6 +2598,28 @@ function OrderDetail({ orderId, goto, user }) {
             <div className="mono text-3xl font-bold" style={{ color: "var(--primary-dark)", letterSpacing: 4 }}>
               {order.pickup_code}
             </div>
+          </div>
+        )}
+
+        {/* Buyer confirms a delivery once it arrives */}
+        {isBuyer && order.fulfillment_method === "delivery" && order.fulfillment_status === "dispatched" && (
+          <div className="space-y-3 mt-4 p-4 rounded-lg border" style={{ borderColor: "var(--primary-soft-border)", background: "var(--primary-soft)" }}>
+            <h4 className="font-bold text-sm" style={{ color: "var(--primary-dark)" }}>Your order is on the way</h4>
+            <p className="text-xs" style={{ color: "var(--primary-dark)" }}>
+              When the goods arrive, confirm here to complete the order.
+            </p>
+            <Button className="agri-btn-block" icon={CheckCircle2} disabled={working} onClick={confirmReceipt}>
+              {working ? "Confirming…" : "Confirm delivery received"}
+            </Button>
+          </div>
+        )}
+
+        {/* Buyer waiting on the seller */}
+        {isBuyer && order.fulfillment_status === "awaiting_seller" && (
+          <div className="p-3 rounded text-sm flex items-center gap-2 mt-4"
+               style={{ background: "var(--surface-alt)", color: "var(--text-muted)" }}>
+            <Clock size={16} />
+            Waiting for the seller to {order.fulfillment_method === "delivery" ? "dispatch" : "prepare"} your order.
           </div>
         )}
 
@@ -3166,14 +2798,14 @@ function MyListings({ goto, role }) {
         <div className="space-y-3">
           {grouped[tab].map((p) => {
             const isProduce = p.category === "produce";
-            const wheat = isProduce ? Wheat : (INPUT_CATEGORIES.find((c) => c.id === p.category)?.icon || Package);
+            const ListingIcon = isProduce ? Wheat : (INPUT_CATEGORIES.find((c) => c.id === p.category)?.icon || Package);
             return (
               <div key={p.listing_id} className="agri-card p-4 flex flex-wrap items-center gap-4">
                 <div
                   className="w-11 h-11 rounded flex items-center justify-center shrink-0"
                   style={{ background: "var(--primary-soft)" }}
                 >
-                  <Wheat size={20} color="var(--primary)" />
+                  <ListingIcon size={20} color="var(--primary)" />
                 </div>
                 <div className="flex-1 min-w-[200px]">
                   <div className="font-semibold text-sm">{titleFor(p)}</div>
@@ -3244,17 +2876,21 @@ function ListForm({ goto, role }) {
   const update = (k, v) => setForm((f) => ({ ...f, [k]: v }));
 
   const submit = async () => {
-    if (!form.title || !form.quantity || !form.price || !form.location) {
+    if (!form.title.trim() || !form.quantity || !form.price || !form.location.trim()) {
       push("Please fill in all required fields", "amber");
+      return;
+    }
+    if (Number(form.quantity) <= 0 || Number(form.price) <= 0) {
+      push("Quantity and price must be greater than zero", "amber");
       return;
     }
 
     const payload = {
-      title: form.title,
+      title: form.title.trim(),
       category: form.category,
       quantity_available: Number(form.quantity),
       price_per_unit: Number(form.price),
-      location: form.location,
+      location: form.location.trim(),
       status: form.status,
       description: form.description || null,
     };
@@ -3296,13 +2932,13 @@ function ListForm({ goto, role }) {
       <div className="agri-card p-5 space-y-4">
         <Field
           label={isFarmer ? "Listing title" : "Product name"}
-          hint={isFarmer ? "e.g. Well-dried Rosecoco beans" : "e.g. DAP Fertilizer 50kg"}
+          hint={isFarmer ? "e.g. Well-dried Kenya Umoja beans" : "e.g. DAP Fertilizer 50kg"}
         >
           <input
             className="agri-input"
             value={form.title}
             onChange={(e) => update("title", e.target.value)}
-            placeholder={isFarmer ? "e.g. Well-dried Rosecoco beans" : "e.g. Knapsack Sprayer 16L"}
+            placeholder={isFarmer ? "e.g. Well-dried Kenya Umoja beans" : "e.g. Knapsack Sprayer 16L"}
           />
         </Field>
 
@@ -3474,383 +3110,844 @@ function exportCsv(rows) {
   URL.revokeObjectURL(url);
 }
 
-function MarketPrices({ guest, goto }) {
-  const [rawRows, setRawRows] = useState([]);
+/* ============================================================================
+   MARKET PRICES — public dashboard of recorded KAMIS bean prices
+   ========================================================================== */
+function MarketPrices({ guest = false }) {
+  const { push } = useToast();
+  const [variety, setVariety] = useState(BEAN_VARIETIES[0]?.value || "all");
+  const [countyInput, setCountyInput] = useState("");
+  const [county, setCounty] = useState("");
+  const [from, setFrom] = useState("");
+  const [to, setTo] = useState("");
+  const [rows, setRows] = useState([]);
   const [loading, setLoading] = useState(true);
-  const [error, setError] = useState("");
-  const [reloadKey, setReloadKey] = useState(0);
-
-  const [variety, setVariety] = useState("all");
-  const [county, setCounty] = useState("all");
-  const [search, setSearch] = useState("");
-  const [sort, setSort] = useState("newest");
-  const [pageSize, setPageSize] = useState(10);
+  const [loadError, setLoadError] = useState("");
   const [page, setPage] = useState(1);
+  const [pageSize, setPageSize] = useState(PAGE_SIZES[0]);
 
-  // Load prices. A failed request shows an error with a retry button,
-  // not an empty table that looks like "no data".
+  // Fetch by variety; county and dates are filtered here so the page works
+  // whichever filters the API supports.
   useEffect(() => {
     let cancelled = false;
     setLoading(true);
-    setError("");
+    setLoadError("");
     (async () => {
       try {
-        const data = await getPrices({});
-        if (!cancelled) setRawRows(data.prices || []);
+        const data = await getPrices(variety === "all" ? {} : { variety });
+        if (!cancelled) setRows(Array.isArray(data.prices) ? data.prices : []);
       } catch (err) {
-        if (!cancelled) setError(err.message || "Couldn't load prices.");
+        if (!cancelled) {
+          setRows([]);
+          setLoadError(err.message || "Failed to load market prices");
+          push(err.message || "Failed to load market prices", "red");
+        }
       } finally {
         if (!cancelled) setLoading(false);
       }
     })();
     return () => { cancelled = true; };
-  }, [reloadKey]);
+  }, [variety, push]);
 
-  // Filter options come from the data, so every option has records behind it
-  const varietyOptions = useMemo(
-    () => [...new Set(rawRows.map((r) => r.bean_variety).filter(Boolean))].sort(),
-    [rawRows]
-  );
-  const countyOptions = useMemo(
-    () => [...new Set(rawRows.map((r) => r.county).filter(Boolean))].sort(),
-    [rawRows]
-  );
+  useEffect(() => { setPage(1); }, [variety, county, from, to, pageSize]);
 
-  const rows = useMemo(() => {
-    const q = search.trim().toLowerCase();
-    const out = rawRows.filter(
-      (r) =>
-        (variety === "all" || r.bean_variety === variety) &&
-        (county === "all" || r.county === county) &&
-        (!q || [r.market_name, r.bean_variety, r.county].some((v) => v && String(v).toLowerCase().includes(q)))
-    );
-    const price = (r) => Number(r.price_per_kg) || 0;
-    out.sort(
-      sort === "price-low" ? (a, b) => price(a) - price(b)
-      : sort === "price-high" ? (a, b) => price(b) - price(a)
-      : (a, b) => rowTime(b) - rowTime(a)
-    );
-    return out;
-  }, [rawRows, variety, county, search, sort]);
+  const filtered = useMemo(() => {
+    const c = county.trim().toLowerCase();
+    return rows
+      .filter((r) => !c || String(r.county || "").toLowerCase().includes(c) ||
+                     String(r.market_name || "").toLowerCase().includes(c))
+      .filter((r) => !from || isoDay(r.recorded_date) >= from)
+      .filter((r) => !to || isoDay(r.recorded_date) <= to)
+      .sort((a, b) => rowTime(b) - rowTime(a)); // newest first
+  }, [rows, county, from, to]);
 
-  // Optional columns only appear when at least one row has a value
-  const has = useMemo(() => {
-    const some = (key) => rows.some((r) => r[key] !== null && r[key] !== undefined && r[key] !== "");
-    return {
-      classification: some("classification"),
-      grade: some("grade"),
-      wholesale: some("wholesale_price"),
-      supply: some("supply_volume"),
-    };
-  }, [rows]);
+  // One point per day: the average retail price across markets that day.
+  const series = useMemo(() => {
+    const byDay = new Map();
+    for (const r of filtered) {
+      const day = isoDay(r.recorded_date);
+      const price = Number(r.price_per_kg);
+      if (!day || !Number.isFinite(price)) continue;
+      const d = byDay.get(day) || { total: 0, n: 0 };
+      d.total += price;
+      d.n += 1;
+      byDay.set(day, d);
+    }
+    return [...byDay.entries()]
+      .sort(([a], [b]) => (a < b ? -1 : 1))
+      .map(([day, d]) => ({ date: day.slice(5), price: Math.round(d.total / d.n) }));
+  }, [filtered]);
 
-  const summary = useMemo(() => {
-    if (rows.length === 0) return null;
-    const latest = rows.reduce((m, r) => Math.max(m, rowTime(r)), 0);
-    const onLatest = rows.filter((r) => rowTime(r) === latest && Number(r.price_per_kg) > 0);
-    const avg = onLatest.length
-      ? onLatest.reduce((s, r) => s + Number(r.price_per_kg), 0) / onLatest.length
-      : null;
-    return {
-      latest,
-      avg,
-      n: onLatest.length,
-      markets: new Set(rows.map((r) => r.market_name).filter(Boolean)).size,
-      count: rows.length,
-    };
-  }, [rows]);
+  const prices = filtered.map((r) => Number(r.price_per_kg)).filter(Number.isFinite);
+  const latest = filtered[0];
+  const average = prices.length ? prices.reduce((s, p) => s + p, 0) / prices.length : null;
+  const low = prices.length ? Math.min(...prices) : null;
+  const high = prices.length ? Math.max(...prices) : null;
+  const marketCount = new Set(filtered.map((r) => r.market_name).filter(Boolean)).size;
 
-  const sources = useMemo(
-    () => [...new Set(rows.map((r) => r.source).filter(Boolean))],
-    [rows]
-  );
-
-  const totalPages = Math.max(1, Math.ceil(rows.length / pageSize));
+  const totalPages = Math.max(1, Math.ceil(filtered.length / pageSize));
   const current = Math.min(page, totalPages);
-  const start = (current - 1) * pageSize;
-  const pageRows = rows.slice(start, start + pageSize);
+  const pageRows = filtered.slice((current - 1) * pageSize, current * pageSize);
 
-  const filtersActive = variety !== "all" || county !== "all" || search.trim() !== "";
-  const clearFilters = () => { setVariety("all"); setCounty("all"); setSearch(""); setPage(1); };
-  const onFilter = (setter) => (e) => { setter(e.target.value); setPage(1); };
-
-  const stats = summary && [
-    { label: "Latest record", value: summary.latest > 0 ? dateText(summary.latest) : "—" },
-    {
-      label: "Average retail price",
-      value: summary.avg === null ? "—" : `${fmtKES(Math.round(summary.avg))}/kg`,
-      mono: true,
-      note: summary.avg === null ? "" : `${summary.n} ${summary.n === 1 ? "record" : "records"} on that date`,
-    },
-    { label: "Markets", value: summary.markets, mono: true },
-    { label: "Records", value: summary.count, mono: true },
-  ];
+  const clearFilters = () => {
+    setCountyInput("");
+    setCounty("");
+    setFrom("");
+    setTo("");
+  };
 
   return (
-    <div className="space-y-5">
+    <div>
       <SectionHeading
-        title="Bean Market Prices"
-        subtitle="Recorded bean prices from market observations."
+        title="Market Prices"
+        subtitle="Recorded bean prices from KAMIS markets across Kenya. These are past observations, not a forecast."
       />
- {/* --- ADD THIS BANNER --- */}
-      <div className="p-3.5 rounded-lg flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-sm" 
-           style={{ background: "var(--blue-soft)", border: "1px solid var(--blue-border)", color: "var(--blue)" }}>
-        <div className="flex items-start gap-2">
-          <Info size={16} className="shrink-0 mt-0.5" />
-          <span>
-            Prices are updated periodically from the official KAMIS portal. For the absolute latest daily prices, check the live source.
-          </span>
-        </div>
-        <a 
-          href="https://kamis.kilimo.go.ke" 
-          target="_blank" 
-          rel="noreferrer"
-          className="shrink-0 font-semibold underline hover:opacity-80 flex items-center gap-1"
-        >
-          Visit KAMIS <ChevronRight size={14} />
-        </a>
-      </div>
-      {guest && (
-        <div
-          className="p-3 rounded text-sm flex items-center gap-2"
-          style={{ background: "var(--amber-soft)", color: "var(--amber)", border: "1px solid var(--amber-border)" }}
-        >
-          <Info size={15} className="shrink-0" />
-          <span>
-            You're viewing public market data.{" "}
-            <button type="button" className="font-semibold underline" onClick={() => goto("register")}>Register</button> or{" "}
-            <button type="button" className="font-semibold underline" onClick={() => goto("login")}>Log in</button>{" "}
-            to access your dashboard.
-          </span>
-        </div>
-      )}
 
-      {/* Summary */}
-      {stats && !loading && !error && (
-        <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
-          {stats.map((s) => (
-            <div key={s.label} className="agri-stat p-4">
-              <div className="text-xs font-semibold uppercase tracking-wide mb-1" style={FAINT}>{s.label}</div>
-              <div className={`text-xl font-bold ${s.mono ? "mono" : ""}`}>{s.value}</div>
-              {s.note && <div className="text-xs mt-0.5" style={MUTED}>{s.note}</div>}
-            </div>
-          ))}
-        </div>
-      )}
-
-      {/* Filters */}
-      <div className="agri-card p-4">
-        <div className="grid sm:grid-cols-2 lg:grid-cols-4 gap-3">
-          <Field label="Bean variety">
-            <select className="agri-select" value={variety} onChange={onFilter(setVariety)}>
-              <option value="all">All varieties</option>
-              {varietyOptions.map((v) => <option key={v} value={v}>{v}</option>)}
-            </select>
-          </Field>
-          <Field label="County">
-            <select className="agri-select" value={county} onChange={onFilter(setCounty)}>
-              <option value="all">All counties</option>
-              {countyOptions.map((c) => <option key={c} value={c}>{c}</option>)}
-            </select>
-          </Field>
-          <Field label="Search">
+      <div className="agri-card p-4 mb-5 grid sm:grid-cols-2 lg:grid-cols-4 gap-3">
+        <Field label="Bean variety">
+          <select className="agri-select" value={variety} onChange={(e) => setVariety(e.target.value)}>
+            <option value="all">All varieties</option>
+            {BEAN_VARIETIES.map((v) => (
+              <option key={v.value} value={v.value}>{v.label} · {v.code}</option>
+            ))}
+          </select>
+        </Field>
+        <form onSubmit={(e) => { e.preventDefault(); setCounty(countyInput.trim()); }}>
+          <label htmlFor="prices-county" className="block text-sm font-medium mb-1">County or market</label>
+          <div className="flex gap-2">
             <input
-              type="text"
-              className="agri-input"
-              placeholder="Market, variety or county"
-              value={search}
-              onChange={onFilter(setSearch)}
+              id="prices-county"
+              className="agri-input min-w-0"
+              value={countyInput}
+              onChange={(e) => setCountyInput(e.target.value)}
+              placeholder="e.g. Nairobi"
             />
-          </Field>
-          <Field label="Sort by">
-            <select className="agri-select" value={sort} onChange={onFilter(setSort)}>
-              <option value="newest">Newest first</option>
-              <option value="price-low">Price: low to high</option>
-              <option value="price-high">Price: high to low</option>
-            </select>
-          </Field>
-        </div>
-        {filtersActive && (
-          <div className="mt-3">
-            <button type="button" className="text-sm font-semibold underline" style={{ color: "var(--primary)" }} onClick={clearFilters}>
-              Clear filters
-            </button>
+            <Button type="submit" size="sm" variant="secondary">Apply</Button>
           </div>
-        )}
+        </form>
+        <Field label="From">
+          <input className="agri-input" type="date" value={from} max={to || undefined} onChange={(e) => setFrom(e.target.value)} />
+        </Field>
+        <Field label="To">
+          <input className="agri-input" type="date" value={to} min={from || undefined} onChange={(e) => setTo(e.target.value)} />
+        </Field>
       </div>
 
-      {/* Results */}
       {loading ? (
-        <PageSkeleton rows={5} />
-      ) : error ? (
-        <EmptyState
-          icon={AlertCircle}
-          title="Couldn't load prices"
-          body={error}
-          action={<Button variant="secondary" onClick={() => setReloadKey((k) => k + 1)}>Try again</Button>}
-        />
-      ) : rows.length === 0 ? (
+        <PageSkeleton rows={4} />
+      ) : loadError ? (
+        <EmptyState icon={TrendingUp} title="Could not load market prices" body={loadError} />
+      ) : filtered.length === 0 ? (
         <EmptyState
           icon={TrendingUp}
-          title="No price records found"
-          body={filtersActive ? "Nothing matches these filters. Try a different variety, county or search." : "No prices have been recorded yet. Check back soon."}
-          action={filtersActive ? <Button variant="secondary" onClick={clearFilters}>Clear filters</Button> : undefined}
+          title="No recorded prices match these filters"
+          body="Try another variety, county or date range."
+          action={<Button variant="secondary" onClick={clearFilters}>Clear filters</Button>}
         />
       ) : (
-        <div className="agri-card overflow-hidden">
-          <div
-            className="px-4 py-3 flex flex-wrap items-center justify-between gap-3 border-b"
-            style={{ borderColor: "var(--border)", background: "var(--surface-alt)" }}
-          >
-            <div>
-              <h3 className="font-semibold text-sm">Price records</h3>
-              <p className="text-xs" style={MUTED} aria-live="polite">
-                {rows.length} {rows.length === 1 ? "record" : "records"}{filtersActive ? " match your filters" : ""}
-              </p>
+        <>
+          <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 mb-5">
+            <StatCard label="Latest price / kg" value={money(latest?.price_per_kg)} icon={TrendingUp} />
+            <StatCard label="Average / kg" value={money(average != null ? Math.round(average) : null)} icon={Receipt} />
+            <StatCard label="Range / kg" value={low != null ? `${money(low)} – ${money(high)}` : "—"} icon={ChevronDown} />
+            <StatCard label="Markets" value={marketCount} icon={MapPin} />
+          </div>
+
+          <div className="agri-card p-5 mb-5">
+            <div className="flex flex-wrap items-center justify-between gap-2 mb-1">
+              <h3 className="font-semibold">Price trend</h3>
+              <span className="text-xs" style={FAINT}>
+                Latest record: {latest?.market_name || "—"} · {dateText(latest?.recorded_date)}
+              </span>
             </div>
-            <button type="button" className="agri-btn agri-btn-secondary agri-btn-sm" onClick={() => exportCsv(rows)}>
-              Download CSV
-            </button>
-          </div>
-
-          {/* Table: tablets and larger */}
-          <div className="hidden md:block agri-table-wrap">
-            <table className="agri-table">
-              <thead>
-                <tr>
-                  <th>Variety</th>
-                  <th>Market</th>
-                  <th>County</th>
-                  {has.classification && <th>Classification</th>}
-                  {has.grade && <th>Grade</th>}
-                  <th style={{ textAlign: "right" }}>Retail / kg</th>
-                  {has.wholesale && <th style={{ textAlign: "right" }}>Wholesale / kg</th>}
-                  {has.supply && <th style={{ textAlign: "right" }}>Supply</th>}
-                  <th>Date</th>
-                  <th>Source</th>
-                </tr>
-              </thead>
-              <tbody>
-                {pageRows.map((r, i) => (
-                  <tr key={r.price_id ?? `${r.market_name}-${r.recorded_date}-${start + i}`}>
-                    <td className="font-medium">{beanLabel(r.bean_variety) || r.bean_variety || "—"}</td>
-                    <td>{r.market_name || "—"}</td>
-                    <td>{r.county || "—"}</td>
-                    {has.classification && <td>{r.classification || "—"}</td>}
-                    {has.grade && <td>{r.grade || "—"}</td>}
-                    <td className="mono font-semibold" style={{ textAlign: "right", color: "var(--primary)" }}>{money(r.price_per_kg)}</td>
-                    {has.wholesale && <td className="mono" style={{ textAlign: "right" }}>{money(r.wholesale_price)}</td>}
-                    {has.supply && <td className="mono" style={{ textAlign: "right" }}>{r.supply_volume || "—"}</td>}
-                    <td style={MUTED}>{dateText(r.recorded_date)}</td>
-                    <td>{r.source ? <span className="agri-badge agri-badge-gray">{r.source}</span> : "—"}</td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-
-          {/* Cards: phones */}
-          <div className="md:hidden">
-            {pageRows.map((r, i) => (
-              <div
-                key={r.price_id ?? `${r.market_name}-${r.recorded_date}-${start + i}`}
-                className="p-4 border-b last:border-b-0"
-                style={{ borderColor: "var(--border)" }}
-              >
-                <div className="flex items-start justify-between gap-3">
-                  <div className="min-w-0">
-                    <div className="font-semibold text-sm">{r.bean_variety || "—"}</div>
-                    <div className="text-xs flex items-center gap-1 mt-0.5" style={MUTED}>
-                      <MapPin size={11} className="shrink-0" />
-                      <span className="truncate">{[r.market_name, r.county].filter(Boolean).join(", ") || "—"}</span>
-                    </div>
-                  </div>
-                  <div className="text-right shrink-0">
-                    <div className="mono font-bold" style={{ color: "var(--primary)" }}>
-                      {money(r.price_per_kg)}<span className="text-xs font-normal" style={MUTED}> /kg</span>
-                    </div>
-                    {has.wholesale && r.wholesale_price ? (
-                      <div className="text-xs" style={MUTED}>Wholesale {money(r.wholesale_price)}</div>
-                    ) : null}
-                  </div>
+            <p className="text-xs mb-4" style={FAINT}>
+              Average retail price per kg across the markets recorded each day.
+            </p>
+            <div style={{ width: "100%", height: 240 }}>
+              {series.length > 1 ? (
+                <ResponsiveContainer>
+                  <LineChart data={series} margin={{ left: -10, right: 10, top: 5 }}>
+                    <CartesianGrid stroke="var(--border)" vertical={false} />
+                    <XAxis dataKey="date" tick={{ fontSize: 11, fill: "var(--text-faint)" }} axisLine={{ stroke: "var(--border)" }} tickLine={false} />
+                    <YAxis tick={{ fontSize: 11, fill: "var(--text-faint)" }} axisLine={false} tickLine={false} width={50} />
+                    <Tooltip contentStyle={{ fontSize: 12, borderRadius: 4, border: "1px solid var(--border)" }} formatter={(v) => [`KES ${v}`, "Avg price/kg"]} />
+                    <Line type="monotone" dataKey="price" stroke="var(--primary)" strokeWidth={2} dot={{ r: 3 }} />
+                  </LineChart>
+                </ResponsiveContainer>
+              ) : (
+                <div className="h-full flex items-center justify-center text-sm" style={FAINT}>
+                  Not enough dates in this range to draw a trend.
                 </div>
-                <div className="flex items-center justify-between mt-2 text-xs" style={FAINT}>
-                  <span className="flex items-center gap-1"><Calendar size={11} />{dateText(r.recorded_date)}</span>
-                  {r.source && <span className="agri-badge agri-badge-gray">{r.source}</span>}
-                </div>
-              </div>
-            ))}
-          </div>
-
-          {/* Footer: sources, rows per page, pagination */}
-          <div
-            className="px-4 py-3 border-t flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between"
-            style={{ borderColor: "var(--border)", background: "var(--surface-alt)" }}
-          >
-            <div className="text-xs space-y-1" style={MUTED}>
-              <div>Showing {start + 1} to {Math.min(start + pageSize, rows.length)} of {rows.length}</div>
-              {sources.length > 0 && <div>Source: {sources.join(", ")}</div>}
-            </div>
-
-            <div className="flex flex-wrap items-center gap-3">
-              <label className="flex items-center gap-2 text-xs" style={MUTED}>
-                Rows per page
-                <select
-                  className="agri-select"
-                  style={{ width: "auto", padding: "5px 8px" }}
-                  value={pageSize}
-                  onChange={(e) => { setPageSize(Number(e.target.value)); setPage(1); }}
-                >
-                  {PAGE_SIZES.map((n) => <option key={n} value={n}>{n}</option>)}
-                </select>
-              </label>
-
-              {totalPages > 1 && (
-                <nav aria-label="Pagination" className="flex items-center gap-1">
-                  <button
-                    type="button"
-                    className="agri-btn agri-btn-secondary agri-btn-sm"
-                    aria-label="Previous page"
-                    disabled={current === 1}
-                    onClick={() => setPage(current - 1)}
-                  >
-                    <ChevronLeft size={14} />
-                  </button>
-                  {pageWindow(current, totalPages).map((p, i) =>
-                    p === "…" ? (
-                      <span key={`gap-${i}`} className="px-1 text-sm" style={FAINT}>…</span>
-                    ) : (
-                      <button
-                        key={p}
-                        type="button"
-                        className={`agri-btn agri-btn-sm ${p === current ? "agri-btn-primary" : "agri-btn-secondary"}`}
-                        aria-label={`Page ${p}`}
-                        aria-current={p === current ? "page" : undefined}
-                        onClick={() => setPage(p)}
-                      >
-                        {p}
-                      </button>
-                    )
-                  )}
-                  <button
-                    type="button"
-                    className="agri-btn agri-btn-secondary agri-btn-sm"
-                    aria-label="Next page"
-                    disabled={current === totalPages}
-                    onClick={() => setPage(current + 1)}
-                  >
-                    <ChevronRight size={14} />
-                  </button>
-                </nav>
               )}
             </div>
           </div>
-        </div>
+
+          <div className="agri-card">
+            <div className="p-4 border-b flex flex-wrap items-center justify-between gap-3" style={{ borderColor: "var(--border)" }}>
+              <div className="text-sm" style={MUTED}>
+                {filtered.length} record{filtered.length === 1 ? "" : "s"}
+              </div>
+              <div className="flex items-center gap-2">
+                <a href="https://kamis.kilimo.go.ke" target="_blank" rel="noreferrer"
+                   className="text-xs font-semibold underline" style={{ color: "var(--primary)" }}>
+                  Official KAMIS portal
+                </a>
+                <Button size="sm" variant="secondary" onClick={() => exportCsv(filtered)}>Export CSV</Button>
+              </div>
+            </div>
+            <div className="agri-table-wrap">
+              <table className="agri-table">
+                <thead>
+                  <tr>
+                    <th>Variety</th>
+                    <th>Market</th>
+                    <th>County</th>
+                    <th>Retail / kg</th>
+                    <th>Wholesale / kg</th>
+                    <th>Date</th>
+                    <th>Source</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {pageRows.map((r, i) => (
+                    <tr key={r.price_id ?? `${r.market_name}-${r.recorded_date}-${i}`}>
+                      <td>{beanShort(r.bean_variety) || r.bean_variety || "—"}</td>
+                      <td className="font-medium">{r.market_name || "—"}</td>
+                      <td>{r.county || "—"}</td>
+                      <td className="mono font-semibold">{money(r.price_per_kg)}</td>
+                      <td className="mono">{money(r.wholesale_price)}</td>
+                      <td>{dateText(r.recorded_date)}</td>
+                      <td><Badge tone={String(r.source || "").includes("KAMIS") ? "green" : "gray"}>{r.source || "—"}</Badge></td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+            <div className="p-3 border-t flex flex-wrap items-center justify-between gap-3 text-sm" style={{ borderColor: "var(--border)" }}>
+              <label className="flex items-center gap-2" style={MUTED}>
+                Rows per page
+                <select className="agri-select" style={{ width: "auto" }} value={pageSize}
+                        onChange={(e) => setPageSize(Number(e.target.value))}>
+                  {PAGE_SIZES.map((n) => <option key={n} value={n}>{n}</option>)}
+                </select>
+              </label>
+              <div className="flex items-center gap-1">
+                <Button size="sm" variant="secondary" disabled={current <= 1}
+                        onClick={() => setPage(current - 1)} aria-label="Previous page">
+                  <ChevronLeft size={14} />
+                </Button>
+                {pageWindow(current, totalPages).map((p, i) =>
+                  p === "…" ? (
+                    <span key={`gap-${i}`} className="px-1" style={FAINT}>…</span>
+                  ) : (
+                    <Button key={p} size="sm" variant={p === current ? "primary" : "secondary"}
+                            onClick={() => setPage(p)} aria-current={p === current ? "page" : undefined}>
+                      {p}
+                    </Button>
+                  )
+                )}
+                <Button size="sm" variant="secondary" disabled={current >= totalPages}
+                        onClick={() => setPage(current + 1)} aria-label="Next page">
+                  <ChevronRight size={14} />
+                </Button>
+              </div>
+            </div>
+          </div>
+
+          {guest && (
+            <p className="text-xs mt-4" style={FAINT}>
+              Create a free account to get input recommendations and buy or sell on BeanLink.
+            </p>
+          )}
+        </>
       )}
     </div>
   );
 }
 
+function Marketplace({
+  goto,
+  guest = false,
+  initialSearch = "",
+  initialCategory = "all",
+  fromRecommendation,
+  user,
+}) {
+  const canPurchase = user?.role !== "admin";
+  const { push } = useToast();
+  const { confirm } = useModal();
+
+  const defaultCounty =
+    user?.role === "farmer" ? user.county?.trim() || "" : "";
+
+  const [category, setCategory] = useState(initialCategory);
+  const [county, setCounty] = useState(defaultCounty);
+  const [countyInput, setCountyInput] = useState(defaultCounty);
+  const [variety, setVariety] = useState("all");
+  const [sort, setSort] = useState("recent");
+  const [search, setSearch] = useState(initialSearch);
+  const [listings, setListings] = useState([]);
+  const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState("");
+
+  const cartKey = guest ? "beanlink_cart_guest" : cartKeyFor(user);
+  const [cart, setCart] = useState(() => {
+    try {
+      const items = JSON.parse(localStorage.getItem(cartKey) || "[]");
+      return Array.isArray(items)
+        ? items.filter((item) => !isOwnListing(item, user))
+        : [];
+    } catch {
+      return [];
+    }
+  });
+  const [isCartOpen, setIsCartOpen] = useState(false);
+  const [checkoutItem, setCheckoutItem] = useState(null);
+  const [paymentOpen, setPaymentOpen] = useState(false);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(cartKey, JSON.stringify(cart));
+    } catch {
+      // The cart remains usable for the current session.
+    }
+  }, [cart, cartKey]);
+
+  useEffect(() => {
+    setSearch(initialSearch);
+    setCategory(initialCategory);
+    setVariety("all");
+  }, [initialSearch, initialCategory]);
+
+  const showProduceFilters = category === "produce" || category === "all";
+
+  useEffect(() => {
+    let cancelled = false;
+
+    async function loadListings() {
+      setLoading(true);
+      setLoadError("");
+
+      try {
+        const params = {};
+        if (category !== "all") params.category = category;
+        if (county) params.county = county;
+        if (showProduceFilters && variety !== "all") params.variety = variety;
+        if (sort !== "recent") params.sort = sort;
+
+        const data = await getMarketplace(params);
+        if (!cancelled) {
+          setListings(
+            (data.listings || []).filter((item) => !isOwnListing(item, user))
+          );
+        }
+      } catch (err) {
+        if (!cancelled) {
+          setListings([]);
+          setLoadError(err.message || "Failed to load marketplace");
+        }
+      } finally {
+        if (!cancelled) setLoading(false);
+      }
+    }
+
+    loadListings();
+    return () => {
+      cancelled = true;
+    };
+  }, [category, county, variety, sort, showProduceFilters, user]);
+
+  const query = search.trim().toLowerCase();
+  const visibleListings = query
+    ? listings.filter((item) =>
+        `${item.title || ""} ${item.description || ""}`
+          .toLowerCase()
+          .includes(query)
+      )
+    : listings;
+
+  const cartTotalCount = cart.reduce((total, item) => total + item.cartQuantity, 0);
+  const cartTotalPrice = cart.reduce(
+    (total, item) => total + Number(item.price_per_unit) * item.cartQuantity,
+    0
+  );
+
+  function showAllCounties() {
+    setCountyInput("");
+    setCounty("");
+  }
+
+  function clearFilters() {
+    setCategory("all");
+    setVariety("all");
+    setSort("recent");
+    setSearch("");
+    setCountyInput(defaultCounty);
+    setCounty(defaultCounty);
+  }
+
+  async function addToCart(item) {
+    if (!canPurchase) return;
+    if (isOwnListing(item, user)) {
+      push("You can’t buy your own listing.", "amber");
+      return;
+    }
+
+    if (guest) {
+      const ok = await confirm({
+        tone: "info",
+        title: "Log in to purchase",
+        body: "You can browse freely, but you need an account to place orders on BeanLink.",
+        confirmLabel: "Log in",
+        cancelLabel: "Keep browsing",
+      });
+      if (ok) goto("login");
+      return;
+    }
+
+    const existing = cart.find((entry) => entry.listing_id === item.listing_id);
+    const nextQuantity = (existing?.cartQuantity || 0) + 1;
+    const available = Number(item.quantity_available);
+
+    if (nextQuantity > available) {
+      push(`Maximum available stock reached (${available})`, "amber");
+      return;
+    }
+
+    setCart((previous) =>
+      existing
+        ? previous.map((entry) =>
+            entry.listing_id === item.listing_id
+              ? { ...item, cartQuantity: nextQuantity }
+              : entry
+          )
+        : [...previous, { ...item, cartQuantity: 1 }]
+    );
+    push(`${item.title || beanLabel(item.variety)} added to cart`, "green");
+  }
+
+  function updateCartQuantity(item, delta) {
+    const nextQuantity = item.cartQuantity + delta;
+    const available = Number(item.quantity_available);
+
+    if (nextQuantity > available) {
+      push(`Maximum available stock reached (${available})`, "amber");
+      return;
+    }
+
+    setCart((previous) =>
+      previous
+        .map((entry) =>
+          entry.listing_id === item.listing_id
+            ? { ...entry, cartQuantity: nextQuantity }
+            : entry
+        )
+        .filter((entry) => entry.cartQuantity > 0)
+    );
+  }
+
+  function removeFromCart(id) {
+    setCart((previous) => previous.filter((item) => item.listing_id !== id));
+    push("Item removed from cart", "amber");
+  }
+
+  function startCheckout(item) {
+    if (!canPurchase) return;
+    if (isOwnListing(item, user)) {
+      push("You can’t buy your own listing.", "amber");
+      return;
+    }
+
+    setCheckoutItem(item);
+    setIsCartOpen(false);
+    setPaymentOpen(true);
+  }
+
+  return (
+    <div className="relative">
+      {fromRecommendation && (
+        <button
+          type="button"
+          onClick={() => goto("recommendation")}
+          className="agri-btn agri-btn-ghost agri-btn-sm mb-3"
+        >
+          <ArrowLeft size={15} aria-hidden="true" /> Back to recommendation
+        </button>
+      )}
+
+      <div className="flex items-start justify-between gap-3">
+        <SectionHeading
+          title="Marketplace"
+          subtitle="Browse bean produce and farm inputs from farmers and suppliers."
+        />
+        {canPurchase && (
+          <button
+            type="button"
+            onClick={() => setIsCartOpen(true)}
+            className="agri-btn agri-btn-secondary shrink-0"
+            aria-label={`View cart, ${cartTotalCount} items`}
+          >
+            <ShoppingBag size={18} />
+            <span className="hidden sm:inline">Cart</span>
+            {cartTotalCount > 0 && <span>{cartTotalCount}</span>}
+          </button>
+        )}
+      </div>
+
+      <div className="flex flex-wrap gap-2 mb-4">
+        {CATEGORY_FILTERS.map((option) => {
+          const active = category === option.id;
+
+          return (
+            <button
+              type="button"
+              key={option.id}
+              aria-pressed={active}
+              onClick={() => {
+                setCategory(option.id);
+                setVariety("all");
+                setSearch("");
+              }}
+              className="agri-btn agri-btn-sm"
+              style={{
+                background: active ? "var(--primary)" : "var(--surface)",
+                color: active ? "#fff" : "var(--text)",
+                border: "1px solid var(--border-strong)",
+              }}
+            >
+              <option.icon size={13} /> {option.label}
+            </button>
+          );
+        })}
+      </div>
+
+      <div className="agri-card p-4 mb-5 grid sm:grid-cols-3 gap-3">
+        <form
+          onSubmit={(event) => {
+            event.preventDefault();
+            setCounty(countyInput.trim());
+          }}
+        >
+          <label htmlFor="marketplace-county" className="block text-sm font-medium mb-1">
+            County or pickup area
+          </label>
+          <div className="flex gap-2">
+            <input
+              id="marketplace-county"
+              className="agri-input min-w-0"
+              value={countyInput}
+              onChange={(event) => setCountyInput(event.target.value)}
+              placeholder="e.g. Kisii"
+            />
+            <Button type="submit" size="sm" variant="secondary">Apply</Button>
+          </div>
+          <p className="text-xs mt-1" style={{ color: "var(--text-muted)" }}>
+            {county ? `Showing listings in ${county}` : "Showing all counties"}
+          </p>
+          {county && (
+            <button
+              type="button"
+              onClick={showAllCounties}
+              className="text-xs underline mt-1"
+            >
+              Show all counties
+            </button>
+          )}
+        </form>
+
+        {showProduceFilters && (
+          <Field
+            label="Bean variety"
+            hint={category === "all" ? "Applies to produce listings only" : undefined}
+          >
+            <select
+              className="agri-select"
+              value={variety}
+              onChange={(event) => setVariety(event.target.value)}
+            >
+              <option value="all">All varieties</option>
+              {BEAN_VARIETIES.map((option) => (
+                <option key={option.value} value={option.value}>
+                  {option.label} · {option.code}
+                </option>
+              ))}
+            </select>
+          </Field>
+        )}
+
+        <Field label="Sort by">
+          <select
+            className="agri-select"
+            value={sort}
+            onChange={(event) => setSort(event.target.value)}
+          >
+            <option value="recent">Most recent</option>
+            <option value="price-low">Price: low to high</option>
+            <option value="price-high">Price: high to low</option>
+            <option value="quantity">Quantity available</option>
+          </select>
+        </Field>
+      </div>
+
+      {search && (
+        <div
+          className="agri-card mb-4 flex flex-wrap items-center justify-between gap-2 p-3 text-sm"
+          style={{
+            background: "var(--primary-soft)",
+            borderColor: "var(--primary-soft-border)",
+          }}
+        >
+          <span>Looking for <strong>{search}</strong></span>
+          <button
+            type="button"
+            className="agri-btn agri-btn-ghost agri-btn-sm"
+            onClick={() => setSearch("")}
+          >
+            <X size={14} aria-hidden="true" /> Clear search
+          </button>
+        </div>
+      )}
+
+      {loading ? (
+        <PageSkeleton rows={6} />
+      ) : loadError ? (
+        <EmptyState icon={Package} title="Could not load listings" body={loadError} />
+      ) : visibleListings.length === 0 ? (
+        <EmptyState
+          icon={ShoppingBag}
+          title={county ? `No matching listings in ${county}` : "No matching listings"}
+          body={
+            county
+              ? "Try a different county or browse all counties for this search."
+              : "Try a different category, variety or search term."
+          }
+          action={
+            <Button
+              type="button"
+              variant="secondary"
+              onClick={county ? showAllCounties : clearFilters}
+            >
+              {county ? "Show all counties" : "Clear filters"}
+            </Button>
+          }
+        />
+      ) : (
+        <div className="grid sm:grid-cols-2 lg:grid-cols-3 gap-4">
+          {visibleListings.map((item) => {
+            const isProduce = item.category === "produce";
+            const listingCategory = CATEGORY_FILTERS.find(
+              (option) => option.id === item.category
+            );
+            const ListingIcon = listingCategory?.icon || Package;
+            const stock = Number(item.quantity_available);
+            const title = isProduce ? `${beanShort(item.variety)} Beans` : item.title;
+
+            return (
+              <div key={item.listing_id} className="agri-card p-4 flex flex-col">
+                <div
+                  className="w-full h-28 rounded mb-3 flex items-center justify-center"
+                  style={{ background: "var(--surface-alt)" }}
+                >
+                  <ListingIcon size={30} color="var(--primary)" aria-hidden="true" />
+                </div>
+
+                {listingCategory && (
+                  <div
+                    className="text-[10px] font-bold uppercase tracking-wider mb-1"
+                    style={{ color: "var(--primary)" }}
+                  >
+                    {listingCategory.label}
+                  </div>
+                )}
+                <div className="font-semibold text-sm mb-1">{title}</div>
+
+                <div
+                  className="text-xs mb-2 flex items-center gap-1"
+                  style={{ color: "var(--text-muted)" }}
+                >
+                  <MapPin size={12} aria-hidden="true" />
+                  {item.location
+                    ? `Listing location: ${item.location}`
+                    : "Listing location unavailable"}
+                </div>
+
+                <div className="mb-3">
+                  {isSellerVerified(item) ? (
+                    <Badge tone="green" icon={ShieldCheck}>{item.seller_name || "Verified seller"}</Badge>
+                  ) : (
+                    <Badge tone="gray">{item.seller_name || "Seller"}</Badge>
+                  )}
+                </div>
+
+                <div className="flex items-center justify-between mb-3">
+                  <div className="mono font-bold">
+                    {fmtKES(item.price_per_unit)}
+                    <span className="text-xs font-normal" style={{ color: "var(--text-faint)" }}>
+                      /{isProduce ? "kg" : "unit"}
+                    </span>
+                  </div>
+                  <Badge tone={stock > 0 ? "green" : "red"}>
+                    {stock > 0 ? `${stock} ${isProduce ? "kg" : "in stock"}` : "Out of stock"}
+                  </Badge>
+                </div>
+
+                <div className="mt-auto flex gap-2">
+                  <Button
+                    type="button"
+                    variant="secondary"
+                    size="sm"
+                    className="agri-btn-block"
+                    onClick={() => goto(isProduce ? "produce-detail" : "input-detail", item)}
+                  >
+                    View Details
+                  </Button>
+                  {canPurchase && (
+                    <Button
+                      type="button"
+                      size="sm"
+                      className="agri-btn-block"
+                      disabled={stock <= 0}
+                      onClick={() => addToCart(item)}
+                    >
+                      Add to Cart
+                    </Button>
+                  )}
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      )}
+
+      {canPurchase && isCartOpen && (
+        <div
+          className="fixed inset-0 z-50 flex justify-end"
+          style={{ background: "rgba(15, 25, 18, 0.5)" }}
+        >
+          <div
+            className="w-full max-w-md h-full flex flex-col p-5 shadow-2xl"
+            style={{
+              background: "var(--surface)",
+              borderLeft: "1px solid var(--border-strong)",
+            }}
+          >
+            <div
+              className="flex items-center justify-between pb-4 border-b"
+              style={{ borderColor: "var(--border)" }}
+            >
+              <div className="flex items-center gap-2 font-bold text-lg">
+                <ShoppingBag size={20} /> My Cart ({cartTotalCount})
+              </div>
+              <button type="button" onClick={() => setIsCartOpen(false)} aria-label="Close cart">
+                <X size={20} />
+              </button>
+            </div>
+
+            <div className="flex-1 overflow-y-auto py-4 space-y-3 agri-scroll">
+              {cart.length === 0 && (
+                <div className="text-center py-12 text-sm" style={{ color: "var(--text-muted)" }}>
+                  <Package size={36} className="mx-auto mb-2 opacity-40" />
+                  Your cart is empty.
+                </div>
+              )}
+              {cart.map((item) => (
+                <div
+                  key={item.listing_id}
+                  className="p-3 border rounded flex items-center justify-between gap-3"
+                  style={{ borderColor: "var(--border)", background: "#FBFBF8" }}
+                >
+                  <div className="min-w-0 flex-1">
+                    <div className="font-semibold text-sm truncate">
+                      {item.category === "produce" ? `${beanShort(item.variety)} Beans` : item.title}
+                    </div>
+                    <div className="text-xs mono">{fmtKES(item.price_per_unit)} each</div>
+                    {item.location && <div className="text-xs break-words">{item.location}</div>}
+                  </div>
+
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      className="w-6 h-6 rounded border font-bold"
+                      aria-label="Decrease quantity"
+                      onClick={() => updateCartQuantity(item, -1)}
+                    >
+                      −
+                    </button>
+                    <span className="mono text-sm">{item.cartQuantity}</span>
+                    <button
+                      type="button"
+                      className="w-6 h-6 rounded border font-bold"
+                      aria-label="Increase quantity"
+                      onClick={() => updateCartQuantity(item, 1)}
+                    >
+                      +
+                    </button>
+                  </div>
+
+                  <div className="text-right shrink-0">
+                    <div className="mono font-bold text-sm">
+                      {fmtKES(Number(item.price_per_unit) * item.cartQuantity)}
+                    </div>
+                    <button
+                      type="button"
+                      className="text-xs hover:underline mt-1"
+                      style={{ color: "var(--red)" }}
+                      onClick={() => removeFromCart(item.listing_id)}
+                    >
+                      Remove
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </div>
+
+            {cart.length > 0 && (
+              <div className="pt-4 border-t space-y-3" style={{ borderColor: "var(--border)" }}>
+                <div className="flex items-center justify-between font-bold">
+                  <span>Total</span>
+                  <span className="mono">{fmtKES(cartTotalPrice)}</span>
+                </div>
+                <div className="space-y-2">
+                  {cart.map((item) => (
+                    <Button
+                      type="button"
+                      key={item.listing_id}
+                      className="agri-btn-block"
+                      size="sm"
+                      onClick={() => startCheckout(item)}
+                    >
+                      Pay {fmtKES(Number(item.price_per_unit) * item.cartQuantity)} for{" "}
+                      {item.category === "produce" ? `${beanShort(item.variety)} Beans` : item.title}
+                    </Button>
+                  ))}
+                </div>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {canPurchase && checkoutItem && (
+        <PaymentModal
+          open={paymentOpen}
+          listing={checkoutItem}
+          quantity={checkoutItem.cartQuantity}
+          goto={goto}
+          onClose={() => setPaymentOpen(false)}
+          onSuccess={() => {
+            setCart((previous) =>
+              previous.filter((item) => item.listing_id !== checkoutItem.listing_id)
+            );
+            setCheckoutItem(null);
+            setPaymentOpen(false);
+            push("Payment completed!", "green");
+            goto("orders");
+          }}
+        />
+      )}
+    </div>
+  );
+}
 /* ============================================================================
    ORDERS
    ========================================================================== */
@@ -3862,8 +3959,8 @@ function Orders({ goto, user }) {
   const [loading, setLoading] = useState(true);
   const [working, setWorking] = useState(null);
 
-  // Farmers and suppliers see orders for their products (they're the seller).
-  // Buyers see orders they placed (they're the buyer).
+  // Everyone sees both sides: orders they placed (as buyer) and orders for
+  // their own listings (as seller). Each row says which via `myRole`.
   const myRole = "all";
       const load = useCallback(async () => {
     setLoading(true);
@@ -3927,7 +4024,7 @@ function Orders({ goto, user }) {
       <SectionHeading title="Orders" subtitle="Manage orders involving your produce and purchased inputs." />
 
       <div className="flex gap-2 mb-5 overflow-x-auto agri-scroll pb-1">
-        {["all", "Pending", "Confirmed", "Processing", "Completed", "Cancelled"].map((s) => (
+        {["all", ...ORDER_STATUSES].map((s) => (
           <button
             key={s}
             onClick={() => setFilter(s)}
@@ -4055,6 +4152,7 @@ function Transactions() {
   const { push } = useToast();
   const [type, setType] = useState("all");
   const [status, setStatus] = useState("all");
+  const [date, setDate] = useState("");
   const [rows, setRows] = useState([]);
   const [loading, setLoading] = useState(true);
 
@@ -4071,19 +4169,22 @@ function Transactions() {
         // Transform the orders into transaction records
         let list = (data.orders || []).map((o) => {
           const isSeller = o.myRole === "seller";
-          
+
           return {
-            id: `TXN-${o.id.replace("ORD-", "")}`,
+            id: `TXN-${String(o.id).replace("ORD-", "")}`,
             date: o.date,
-            type: isSeller ? "Produce Sale" : "Input Purchase",
-            description: `${o.item} · ${isSeller ? "Sold to" : "Bought from"} ${o.counterpartyName}`,
+            // Suppliers sell inputs and buyers buy produce, so label by
+            // direction rather than assuming what was traded.
+            type: isSeller ? "Sale" : "Purchase",
+            description: `${o.item} · ${isSeller ? "Sold to" : "Bought from"} ${o.counterpartyName || "—"}`,
             // If I sold, money comes in (+). If I bought, money goes out (-).
-            amount: isSeller ? o.amount : -o.amount,
+            amount: isSeller ? Number(o.amount) : -Number(o.amount),
             status: o.status,
           };
         });
-        
+
         if (type !== "all") list = list.filter((t) => t.type === type);
+        if (date) list = list.filter((t) => isoDay(t.date) === date);
         setRows(list);
       } catch (err) {
         push(err.message || "Failed to load transactions", "red");
@@ -4092,7 +4193,7 @@ function Transactions() {
       }
     })();
     return () => { cancelled = true; };
-  }, [type, status, push]);
+  }, [type, status, date, push]);
 
   return (
     <div>
@@ -4101,20 +4202,19 @@ function Transactions() {
         <Field label="Transaction type">
           <select className="agri-select" value={type} onChange={(e) => setType(e.target.value)}>
             <option value="all">All types</option>
-            <option>Produce Sale</option>
-            <option>Input Purchase</option>
+            <option>Sale</option>
+            <option>Purchase</option>
           </select>
         </Field>
         <Field label="Status">
           <select className="agri-select" value={status} onChange={(e) => setStatus(e.target.value)}>
             <option value="all">All statuses</option>
-            <option>Pending</option>
-            <option>Processing</option>
-            <option>Completed</option>
-            <option>Cancelled</option>
+            {ORDER_STATUSES.map((s) => <option key={s}>{s}</option>)}
           </select>
         </Field>
-        <Field label="Date"><input className="agri-input" type="date" /></Field>
+        <Field label="Date">
+          <input className="agri-input" type="date" value={date} onChange={(e) => setDate(e.target.value)} />
+        </Field>
       </div>
       {loading ? (
         <PageSkeleton rows={3} />
@@ -4499,6 +4599,7 @@ function AdminMarketPrices() {
   // Bulk Upload States
   const [csvFile, setCsvFile] = useState(null);
   const [bulkPreviewCount, setBulkPreviewCount] = useState(0);
+  const [fileInputKey, setFileInputKey] = useState(0);
 
   // Manual Form State
   const [form, setForm] = useState({
@@ -4548,7 +4649,7 @@ function AdminMarketPrices() {
       open({
         tone: "success",
         title: "Price record saved",
-        body: "The new market price is now live on the public KAMIS dashboard.",
+        body: "The new market price now appears on the BeanLink Market Prices page.",
         confirmLabel: "Done",
       });
       setForm({
@@ -4590,7 +4691,7 @@ function AdminMarketPrices() {
   // Handle Bulk Import Upload Action
   const handleBulkImport = async () => {
     if (!csvFile) {
-      push("Please select a KAMIS CSV or Excel export file first", "amber");
+      push("Please select a KAMIS CSV export file first", "amber");
       return;
     }
 
@@ -4600,23 +4701,29 @@ function AdminMarketPrices() {
       formData.append("file", csvFile);
 
       // Call batch import API endpoint
-      await adminBatchImportPrices(formData);
+      const res = await adminBatchImportPrices(formData);
 
+      // Prefer the server's count: rows it skipped as invalid or duplicate
+      // were not imported, even though they were in the file.
+      const imported = res?.imported ?? res?.inserted ?? res?.count;
       open({
         tone: "success",
-        title: "KAMIS Bulk Import Successful",
-        body: `Processed and imported ${bulkPreviewCount} price records.`,
-        confirmLabel: "Great",
+        title: "KAMIS import complete",
+        body: imported != null
+          ? `Imported ${imported} of ${bulkPreviewCount} price records.`
+          : `Processed ${bulkPreviewCount} rows from the file.`,
+        confirmLabel: "Done",
       });
 
       setCsvFile(null);
       setBulkPreviewCount(0);
+      setFileInputKey((k) => k + 1); // clear the file picker
       load();
     } catch (err) {
       open({
         tone: "error",
         title: "Bulk Import Failed",
-        body: err.message || "Ensure the CSV file columns match the KAMIS export format.",
+        body: err.message || "Make sure the CSV columns match the KAMIS export format.",
         confirmLabel: "Close",
       });
     } finally {
@@ -4636,7 +4743,6 @@ function AdminMarketPrices() {
         <div className="space-y-5 lg:col-span-1 h-fit">
           
           {/* BULK KAMIS CSV IMPORT CARD */}
-                   {/* BULK KAMIS CSV IMPORT CARD */}
           <div className="agri-card p-5 border-emerald-200 bg-emerald-50/30">
             <div className="flex items-center gap-2 mb-3">
               <h3 className="font-semibold text-gray-900">Periodic KAMIS Import</h3>
@@ -4657,8 +4763,9 @@ function AdminMarketPrices() {
             <div className="space-y-3">
               <Field label="Select KAMIS File">
                 <input
+                  key={fileInputKey}
                   type="file"
-                  accept=".csv"
+                  accept=".csv,text/csv"
                   className="agri-input text-xs"
                   onChange={handleFileSelect}
                 />
@@ -5048,14 +5155,16 @@ function GuestPage({ children, page, goto, goLogin, goRegister }) {
 }
 function Onboarding({ user, onComplete }) {
   const [loading, setLoading] = useState(false);
+  const [error, setError] = useState("");
 
   const handleSelect = async (selectedRole) => {
     setLoading(true);
+    setError("");
     try {
-      const data = await completeOnboarding(selectedRole); 
+      const data = await completeOnboarding(selectedRole);
       onComplete(data);
     } catch (err) {
-      alert("Failed to save your selection. Please try again.");
+      setError(err.message || "Failed to save your selection. Please try again.");
     } finally {
       setLoading(false);
     }
@@ -5074,6 +5183,12 @@ function Onboarding({ user, onComplete }) {
           </p>
         </div>
 
+        {error && (
+          <div className="text-sm p-2.5 rounded mb-3" role="alert"
+               style={{ background: "var(--red-soft)", color: "var(--red)", border: "1px solid var(--red-border)" }}>
+            {error}
+          </div>
+        )}
         <div className="space-y-3">
           {[
             { role: "farmer", icon: Sprout, title: "I want to grow and sell beans", desc: "Get AI recommendations, list harvests, and track market prices." },
@@ -5167,7 +5282,7 @@ const goBack = () => {
     }
   };
  const handleOnboardingComplete = ({ user: updatedUser, token }) => {
-  if (!updatedUser || updatedUser.onboarding_completed !== true) {
+  if (!updatedUser || updatedUser.onboarding_completed === false) {
     throw new Error("Onboarding was not completed successfully.");
   }
 
@@ -5201,9 +5316,14 @@ const goBack = () => {
 
     setSession(null);
     setRecommendationResult(null);
+    setSelectedItem(null);
+    setReturnTo(null);
     setPage("landing");
   };
-if (session && session.onboarding_completed !== true) {
+  // Only users the backend explicitly marks as not onboarded see the role
+  // picker. Treating a missing field as "not onboarded" would send existing
+  // users (or sessions saved before the field existed) back to onboarding.
+  if (session && session.onboarding_completed === false) {
   return (
     <ToastHost>
       <ModalHost>
@@ -5257,10 +5377,7 @@ if (session && session.onboarding_completed !== true) {
           <ProduceDetail item={selectedItem} goto={goto} guest />
         </GuestPage>
       );
-      if (page === "onboarding") {
-    return <Onboarding user={session} onComplete={handleOnboardingComplete} />;
-  }
-        } else {
+    } else {
       guestContent = <Landing goto={goto} goLogin={goLogin} goRegister={goRegister} />;
     }
 
