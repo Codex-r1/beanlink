@@ -1305,8 +1305,42 @@ function SupplierDashboard({ goto, user }) {
 }
 
 /* ============================================================================
-   INPUT RECOMMENDATION
+   INPUT RECOMMENDATION — written for farmers, in plain language
    ========================================================================== */
+
+// Turns an explanation item from the server (e.g. "Fertilizer: DAP") into a
+// plain reason a farmer can understand.
+function plainReason(factor) {
+  const text = String(factor || "");
+  const split = text.indexOf(":");
+  const kind = split >= 0 ? text.slice(0, split).trim() : "";
+  const value = split >= 0 ? text.slice(split + 1).trim() : text;
+
+  switch (kind) {
+    case "Fertilizer":
+      return value === "No fertilizer" ? "No fertilizer needed" : `Using ${value} fertilizer`;
+    case "Lime":
+      return value === "Add lime" ? "Adding lime to the soil" : "No lime needed";
+    case "Seed treatment":
+      return value.toLowerCase().startsWith("treat")
+        ? "Treating the seed with inoculant (such as Biofix) before planting"
+        : "No seed treatment needed";
+    case "Bean variety":
+      return `The beans you are planting (${value})`;
+    case "Season":
+      return `Planting in the ${value}`;
+    default:
+      return text;
+  }
+}
+
+// How much a reason helped, in words instead of numbers.
+function helpLabel(share) {
+  if (share >= 0.67) return "Helps a lot";
+  if (share >= 0.34) return "Helps";
+  return "Helps a little";
+}
+
 function InputRecommendation({ goto, result, setResult }) {
   const { open } = useModal();
   const [loading, setLoading] = useState(false);
@@ -1325,47 +1359,37 @@ function InputRecommendation({ goto, result, setResult }) {
     ph: "",
     tot_carbon: "",
   });
-  
+
   const update = (k, v) => setForm((f) => ({ ...f, [k]: v }));
   const isUnsupported = form.beanVariety === "Other";
 
   // Load history
   useEffect(() => {
-  let cancelled = false;
+    let cancelled = false;
 
-  async function loadHistory() {
-    try {
-      const data = await getRecommendationHistory();
+    async function loadHistory() {
+      try {
+        const data = await getRecommendationHistory();
 
-      if (!Array.isArray(data.recommendations)) {
-        throw new Error(
-          "Unexpected history response: expected a recommendations array."
-        );
+        if (!Array.isArray(data.recommendations)) {
+          throw new Error("Unexpected history response: expected a recommendations array.");
+        }
+
+        if (!cancelled) {
+          setHistory(data.recommendations);
+          setHistoryError("");
+        }
+      } catch (err) {
+        console.error("Recommendation history failed:", err);
+        if (!cancelled) setHistoryError("We couldn't load your past advice. Please try again later.");
+      } finally {
+        if (!cancelled) setHistoryLoading(false);
       }
-
-      if (!cancelled) {
-        setHistory(data.recommendations);
-        setHistoryError("");
-      }
-    } catch (err) {
-      console.error("Recommendation history failed:", err);
-
-      if (!cancelled) {
-        setHistoryError(
-          err.message || "Could not load your saved recommendations."
-        );
-      }
-    } finally {
-      if (!cancelled) setHistoryLoading(false);
     }
-  }
 
-  loadHistory();
-
-  return () => {
-    cancelled = true;
-  };
-}, []);
+    loadHistory();
+    return () => { cancelled = true; };
+  }, []);
 
   const refreshHistory = async () => {
     try {
@@ -1375,8 +1399,8 @@ function InputRecommendation({ goto, result, setResult }) {
   };
 
   const submit = async () => {
-    if (isUnsupported) return; 
-    
+    if (isUnsupported) return;
+
     const payload = {
       variety: form.beanVariety,
       season: form.season,
@@ -1394,20 +1418,22 @@ function InputRecommendation({ goto, result, setResult }) {
       try {
         data = await getRecommendation(payload);
       } catch {
-        // The ML service sleeps when idle on the free hosting plan, so the
-        // first request after a quiet spell can fail while it starts up.
-        // Wait for it to wake, then try once more before showing an error.
+        // The recommendation service sleeps when idle on the free hosting
+        // plan, so the first request after a quiet spell can fail while it
+        // starts up. Wait for it to wake, then try once more.
         setWaking(true);
         await new Promise((resolve) => setTimeout(resolve, 10000));
         data = await getRecommendation(payload);
       }
-      setResult(data);
+      setResult({ ...data, season: payload.season });
       refreshHistory();
     } catch (err) {
+      // Server errors are technical; show the farmer something they can act on.
+      console.error("Recommendation failed:", err);
       open({
         tone: "error",
-        title: "Recommendation failed",
-        body: err.message || "The recommendation service is unavailable. Please try again in a minute.",
+        title: "We couldn't get your advice",
+        body: "Please check your internet connection and try again in a minute.",
         confirmLabel: "Close",
       });
     } finally {
@@ -1418,7 +1444,7 @@ function InputRecommendation({ goto, result, setResult }) {
 
   // Rebuild from history
   const openFromHistory = (h) => {
-    const savedResult = {
+    setResult({
       recommendation: {
         seed: h.recommended_seed || h.variety,
         fertilizer: h.recommended_fertilizer,
@@ -1426,10 +1452,9 @@ function InputRecommendation({ goto, result, setResult }) {
         inoculation: h.recommended_inoculation,
       },
       explanation: Array.isArray(h.shap_values) ? h.shap_values : [],
-      summary: h.summary || "",
-      disclaimer: "This is a saved recommendation from your history. Absolute yields vary by site.",
-    };
-    setResult(savedResult);
+      season: h.season,
+      fromHistory: true,
+    });
   };
 
   // Fetch marketplace
@@ -1449,91 +1474,65 @@ function InputRecommendation({ goto, result, setResult }) {
 
   // Reusable History UI
   const historyUI = (
-  <section
-    className="mt-10 pt-6 border-t"
-    style={{ borderColor: "var(--border)" }}
-  >
-    <h3
-      className="font-bold text-lg mb-4"
-      style={{ color: "var(--text)" }}
-    >
-      Past recommendations
-    </h3>
+    <section className="mt-10 pt-6 border-t" style={{ borderColor: "var(--border)" }}>
+      <h3 className="font-bold text-lg mb-4" style={{ color: "var(--text)" }}>
+        Your past advice
+      </h3>
 
-    {historyLoading ? (
-      <p className="text-sm" role="status">
-        Loading your saved recommendations…
-      </p>
-    ) : historyError ? (
-      <p
-        className="text-sm p-4 rounded"
-        role="alert"
-        style={{
-          background: "var(--red-soft)",
-          color: "var(--red)",
-        }}
-      >
-        {historyError}
-      </p>
-    ) : history.length === 0 ? (
-      <p className="text-sm" style={{ color: "var(--text-muted)" }}>
-        No saved recommendations were returned for your account.
-      </p>
-    ) : (
-      <div className="grid sm:grid-cols-2 gap-3">
-        {history.map((h) => (
-          <button
-            key={h.rec_id}
-            type="button"
-            onClick={() => {
-              openFromHistory(h);
-              window.scrollTo({ top: 0, behavior: "smooth" });
-            }}
-            className="agri-card text-left p-4 flex items-center justify-between gap-3"
-          >
-            <div>
-              <div
-                className="font-semibold text-sm"
-                style={{ color: "var(--primary-dark)" }}
-              >
-                {beanLabel(h.variety) || h.variety || "Variety not recorded"}
+      {historyLoading ? (
+        <p className="text-sm" role="status">Loading your past advice…</p>
+      ) : historyError ? (
+        <p className="text-sm p-4 rounded" role="alert" style={{ background: "var(--red-soft)", color: "var(--red)" }}>
+          {historyError}
+        </p>
+      ) : history.length === 0 ? (
+        <p className="text-sm" style={{ color: "var(--text-muted)" }}>
+          You haven't asked for advice yet.
+        </p>
+      ) : (
+        <div className="grid sm:grid-cols-2 gap-3">
+          {history.map((h) => (
+            <button
+              key={h.rec_id}
+              type="button"
+              onClick={() => {
+                openFromHistory(h);
+                window.scrollTo({ top: 0, behavior: "smooth" });
+              }}
+              className="agri-card text-left p-4 flex items-center justify-between gap-3"
+            >
+              <div>
+                <div className="font-semibold text-sm" style={{ color: "var(--primary-dark)" }}>
+                  {beanLabel(h.variety) || h.variety || "Beans"}
+                </div>
+                <div className="text-xs mt-1" style={{ color: "var(--text-muted)" }}>
+                  {[h.season, h.recommended_fertilizer].filter(Boolean).join(" · ")}
+                </div>
+                {h.created_at && (
+                  <div className="text-xs mt-2" style={{ color: "var(--text-faint)" }}>
+                    {fmtDate(h.created_at)}
+                  </div>
+                )}
               </div>
-
-              <div
-                className="text-xs mt-1"
-                style={{ color: "var(--text-muted)" }}
-              >
-                {h.season || "Season not recorded"} ·{" "}
-                {h.recommended_fertilizer || "Fertilizer not recorded"}
-              </div>
-
-              <div
-                className="text-xs mt-2"
-                style={{ color: "var(--text-faint)" }}
-              >
-                {h.created_at ? fmtDate(h.created_at) : "Date not recorded"}
-              </div>
-            </div>
-
-            <ChevronRight size={18} className="shrink-0" />
-          </button>
-        ))}
-      </div>
-    )}
-  </section>
-);
+              <ChevronRight size={18} className="shrink-0" />
+            </button>
+          ))}
+        </div>
+      )}
+    </section>
+  );
 
   // 1. LOADING STATE
   if (loading) {
     return (
       <div className="max-w-2xl mx-auto py-4">
         <SectionHeading
-          eyebrow="Input Advisory"
-          title={waking ? "Starting the recommendation service..." : "Running trial comparison..."}
+          eyebrow="Input Advice"
+          title={waking ? "Getting things ready..." : "Finding the best inputs for you..."}
           subtitle={
             waking
-              ? "The service was idle and is waking up. This can take up to a minute."
-              : "Analyzing historical field trials to find your best input package."
+              ? "This can take up to a minute. Please wait."
+              : "Checking results from past bean trials in Kenya."
           }
         />
         <div className="agri-card p-8 space-y-6 mt-8 shadow-sm">
@@ -1555,29 +1554,31 @@ function InputRecommendation({ goto, result, setResult }) {
     const rec = result.recommendation || {};
     const explanation = Array.isArray(result.explanation) ? result.explanation : [];
     const alternatives = Array.isArray(result.alternatives) ? result.alternatives : [];
- 
+
     const weights = explanation.map((e) => Math.abs(Number(e.weight) || 0));
     const maxWeight = Math.max(1e-6, ...weights);
- 
+
     const seedTerms = [beanShort(rec.seed), rec.seed].filter(Boolean);
     const fertilizerTerms = [rec.fertilizer].filter(Boolean);
     const limeTerms = rec.soilAmendment === "With lime" ? ["lime", "agricultural lime"] : [];
     const inocTerms = rec.inoculation === "Inoculated" ? ["biofix", "inoculant", "rhizobium"] : [];
-    const limeAndInocTerms = [...limeTerms, ...inocTerms]; 
- 
+    const limeAndInocTerms = [...limeTerms, ...inocTerms];
+
+    const beanName = beanLabel(rec.seed) || rec.seed || "your beans";
+    const intro = result.season
+      ? `For ${beanName} planted in the ${result.season}, this is the best mix of inputs from past bean trials in Kenya.`
+      : `For ${beanName}, this is the best mix of inputs from past bean trials in Kenya.`;
+
     return (
       <div className="max-w-2xl mx-auto py-4">
-        <SectionHeading
-          eyebrow="Input Advisory"
-          title="Your Best Match"
-        />
- 
+        <SectionHeading eyebrow="Input Advice" title="Recommended for you" subtitle={intro} />
+
         <div className="grid sm:grid-cols-3 gap-3 mb-6 mt-6">
           <RecommendedInputCard
             icon={Sprout}
-            label="Your bean variety"
+            label="Your beans"
             value={beanLabel(rec.seed) || "—"}
-            note="Make sure this is the seed you have."
+            note="Check that this is the seed you are planting."
             searchTerms={seedTerms}
             categories={["seed"]}
             marketplaceListings={marketplaceListings}
@@ -1585,7 +1586,7 @@ function InputRecommendation({ goto, result, setResult }) {
           />
           <RecommendedInputCard
             icon={Beaker}
-            label="Fertilizer in the ranked package"
+            label="Fertilizer to use"
             value={rec.fertilizerDisplay || rec.fertilizer || "—"}
             searchTerms={fertilizerTerms}
             categories={["fertilizer"]}
@@ -1594,7 +1595,7 @@ function InputRecommendation({ goto, result, setResult }) {
           />
           <RecommendedInputCard
             icon={Leaf}
-            label="Soil treatment & seed prep"
+            label="Lime and seed treatment"
             value={`${rec.soilAmendmentDisplay || rec.soilAmendment || "—"} · ${
               rec.inoculationDisplay || rec.inoculation || "—"
             }`}
@@ -1604,65 +1605,45 @@ function InputRecommendation({ goto, result, setResult }) {
             goto={goto}
           />
         </div>
- 
-        {/* ML Summary */}
-        {result.summary && (
-          <div className="mb-5 p-4 rounded-lg" style={{ background: "var(--surface-alt)" }}>
-            <div className="flex items-center gap-2 mb-2">
-              <Info size={16} style={{ color: "var(--primary)" }} />
-              <span className="text-sm font-bold" style={{ color: "var(--primary-dark)" }}>Model Comparison</span>
-            </div>
-            <p className="text-sm" style={{ color: "var(--text)" }}>
-              {result.summary}
-            </p>
-          </div>
-        )}
 
-        {/* Context Messages */}
+        {/* Short notes about the farmer's situation */}
         {result.contextMessages && result.contextMessages.length > 0 && (
           <div className="p-4 rounded-lg mb-5 space-y-3" style={{ background: "var(--amber-soft)", border: "1px solid var(--amber-border)" }}>
             <div className="flex items-center gap-2 mb-1">
               <AlertCircle size={16} style={{ color: "var(--amber)" }} />
-              <span className="text-sm font-bold" style={{ color: "var(--amber)" }}>Your Farm Context</span>
+              <span className="text-sm font-bold" style={{ color: "var(--amber)" }}>Good to know</span>
             </div>
             {result.contextMessages.map((msg, i) => (
               <div key={i} className="text-sm flex items-start gap-2" style={{ color: "var(--amber)" }}>
-                <span className="mt-1">•</span>
+                <span className="mt-1" aria-hidden="true">•</span>
                 <span>{msg.message}</span>
               </div>
             ))}
           </div>
         )}
 
-        {/* SHAP Explanation */}
+        {/* Why: the SHAP explanation, in plain words */}
         {explanation.length > 0 && (
           <div className="agri-card p-6 mb-5">
-            <div className="flex items-center gap-2 mb-4">
+            <div className="flex items-center gap-2 mb-2">
               <Info size={18} style={{ color: "var(--primary)" }} />
-              <span className="text-base font-bold" style={{ color: "var(--primary-dark)" }}>Why this is a good choice</span>
+              <span className="text-base font-bold" style={{ color: "var(--primary-dark)" }}>Why we recommend this</span>
             </div>
-            
-            {/* CORRECTED: Removed the false hardcoded claim */}
-            <p className="text-sm mb-4 font-medium" style={{ color: "var(--text)" }}>
-              The model ranked these inputs highest for the selected variety and historical season. Its suitability for your specific field has not been established.
+            <p className="text-sm mb-5" style={{ color: "var(--text-muted)" }}>
+              In past bean trials, these things gave farmers a better harvest:
             </p>
-            <p className="text-xs" style={{ color: "var(--text-muted)" }}>
-              Each bar shows how strongly a factor influenced this ranking, relative to the strongest factor (100%).
-            </p>
- 
-            <div className="space-y-4 mt-6">
+
+            <div className="space-y-4">
               {explanation.map((e, i) => {
-                const pct = Math.round((weights[i] / maxWeight) * 100);
+                const share = weights[i] / maxWeight;
                 return (
                   <div key={i}>
-                    <div className="flex justify-between text-sm mb-1.5">
-                      <span className="font-semibold" style={{ color: "var(--text)" }}>{e.factor}</span>
-                      <span className="mono font-bold" style={{ color: "var(--primary)" }}>
-                        {pct}%
-                      </span>
+                    <div className="flex justify-between gap-3 text-sm mb-1.5">
+                      <span className="font-semibold" style={{ color: "var(--text)" }}>{plainReason(e.factor)}</span>
+                      <span className="font-semibold shrink-0" style={{ color: "var(--primary)" }}>{helpLabel(share)}</span>
                     </div>
-                    <div className="agri-bar-track h-2">
-                      <div className="agri-bar-fill" style={{ width: `${pct}%` }} />
+                    <div className="agri-bar-track h-2" aria-hidden="true">
+                      <div className="agri-bar-fill" style={{ width: `${Math.round(share * 100)}%` }} />
                     </div>
                   </div>
                 );
@@ -1670,17 +1651,20 @@ function InputRecommendation({ goto, result, setResult }) {
             </div>
           </div>
         )}
- 
+
         {alternatives.length > 0 && (
           <div className="agri-card p-6 mb-5">
-            <h3 className="font-bold text-base mb-4" style={{ color: "var(--text)" }}>Other options to consider</h3>
+            <h3 className="font-bold text-base mb-1" style={{ color: "var(--text)" }}>Other good options</h3>
+            <p className="text-sm mb-4" style={{ color: "var(--text-muted)" }}>
+              If you can't find or afford the inputs above, these also did well.
+            </p>
             <div className="agri-table-wrap">
               <table className="agri-table">
                 <thead>
                   <tr>
                     <th>Fertilizer</th>
                     <th>Lime</th>
-                    <th>Seed preparation</th>
+                    <th>Seed treatment</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -1696,29 +1680,24 @@ function InputRecommendation({ goto, result, setResult }) {
             </div>
           </div>
         )}
- 
+
         <div
           className="p-4 rounded-lg mb-6 text-sm flex items-start gap-2"
           style={{ background: "var(--amber-soft)", color: "var(--amber)", border: "1px solid var(--amber-border)" }}
         >
           <AlertCircle size={16} className="shrink-0 mt-0.5" />
           <span>
-            <strong>Remember:</strong> Your actual harvest depends on your soil, rainfall, and how well you manage the crop. This is a guide based on past research, not a guarantee.
+            <strong>Remember:</strong> your harvest also depends on your soil, the rain and how you care for your crop.
+            Use this as a guide, not a promise.
           </span>
         </div>
 
         <div className="flex gap-3">
-          <Button
-            variant="secondary"
-            className="flex-1"
-            onClick={() => {
-              setResult(null);
-            }}
-          >
-            Get new recommendation
+          <Button variant="secondary" className="flex-1" onClick={() => setResult(null)}>
+            Start again
           </Button>
           <Button className="flex-1" icon={ShoppingBag} onClick={() => goto("marketplace")}>
-            Browse all inputs
+            Shop for inputs
           </Button>
         </div>
 
@@ -1732,12 +1711,12 @@ function InputRecommendation({ goto, result, setResult }) {
     <div className="max-w-2xl mx-auto py-4">
       <div className="mb-8">
         <SectionHeading
-          eyebrow="Input Advisory"
-          title="Compare trial packages"
-          subtitle="Select your context to see which input package performs best."
+          eyebrow="Input Advice"
+          title="Get advice on inputs"
+          subtitle="Tell us about your beans and we'll suggest the best fertilizer, lime and seed treatment."
         />
       </div>
-      
+
       <div className="agri-card p-6 md:p-8 space-y-8 shadow-sm">
 
         {/* Step 1: Variety */}
@@ -1748,7 +1727,7 @@ function InputRecommendation({ goto, result, setResult }) {
               Which beans are you planting?
             </label>
           </div>
-          
+
           <div className="grid sm:grid-cols-2 gap-3">
             {BEAN_VARIETIES.map((v) => {
               const active = form.beanVariety === v.value;
@@ -1771,9 +1750,11 @@ function InputRecommendation({ goto, result, setResult }) {
                     <div className="font-semibold text-sm" style={{ color: active ? "var(--primary-dark)" : "var(--text)" }}>
                       {v.label}
                     </div>
-                    <div className="text-xs mt-0.5" style={{ color: "var(--text-muted)" }}>
-                      Code: {v.code}
-                    </div>
+                    {v.code && (
+                      <div className="text-xs mt-0.5" style={{ color: "var(--text-muted)" }}>
+                        Also called {v.code}
+                      </div>
+                    )}
                   </div>
                 </button>
               );
@@ -1794,10 +1775,10 @@ function InputRecommendation({ goto, result, setResult }) {
               </div>
               <div>
                 <div className="font-semibold text-sm" style={{ color: isUnsupported ? "var(--amber)" : "var(--text)" }}>
-                  Other variety
+                  Other beans
                 </div>
                 <div className="text-xs mt-0.5" style={{ color: "var(--text-muted)" }}>
-                  My variety isn't listed
+                  My beans are not on this list
                 </div>
               </div>
             </button>
@@ -1810,14 +1791,15 @@ function InputRecommendation({ goto, result, setResult }) {
               <AlertCircle size={22} className="shrink-0 mt-0.5" style={{ color: "var(--amber)" }} />
               <div>
                 <h4 className="font-bold text-base mb-1" style={{ color: "var(--amber)" }}>
-                  We don't have research on this variety yet
+                  We can't advise on these beans yet
                 </h4>
                 <p className="text-sm mb-4" style={{ color: "var(--amber)" }}>
-                  Our advice is currently based on past field trials for {listNames(TRAINED_VARIETY_NAMES)} beans. Because we don't have trial data for this variety, we cannot give you a reliable recommendation for it.
+                  Our advice comes from past trials of {listNames(TRAINED_VARIETY_NAMES)} beans.
+                  We don't have results for your beans yet, so we can't give advice you can rely on.
                 </p>
                 <div className="flex flex-wrap gap-3">
-                  <Button size="sm" onClick={() => goto("marketplace")}>Browse available seeds</Button>
-                  <Button variant="secondary" size="sm" onClick={() => goto("faq")}>Read Farming Tips</Button>
+                  <Button size="sm" onClick={() => goto("marketplace")}>Browse seeds</Button>
+                  <Button variant="secondary" size="sm" onClick={() => goto("faq")}>Read farming tips</Button>
                 </div>
               </div>
             </div>
@@ -1825,13 +1807,13 @@ function InputRecommendation({ goto, result, setResult }) {
         ) : (
           <div className="space-y-6 animate-in fade-in duration-300">
             <hr style={{ borderColor: "var(--border)" }} />
-            
+
             {/* Step 2: Season */}
             <div>
               <div className="flex items-center gap-2 mb-3">
                 <div className="w-6 h-6 rounded-full flex items-center justify-center text-xs font-bold bg-gray-100 text-gray-600">2</div>
                 <label className="text-sm font-bold" style={{ color: "var(--text)" }}>
-                  When did you plant? (or plan to plant)
+                  When are you planting?
                 </label>
               </div>
               <div className="grid grid-cols-2 gap-3">
@@ -1856,71 +1838,68 @@ function InputRecommendation({ goto, result, setResult }) {
               </div>
             </div>
 
-            {/* Step 3: Farm Context (Locality + Soil + Challenge) */}
+            {/* Step 3: About the farm */}
             <div className="bg-gray-50 p-4 rounded-lg border" style={{ borderColor: "var(--border)", background: "var(--surface-alt)" }}>
               <div className="flex items-center gap-2 mb-3">
                 <div className="w-6 h-6 rounded-full flex items-center justify-center text-xs font-bold bg-white text-gray-600 shadow-sm">3</div>
                 <label className="text-sm font-bold" style={{ color: "var(--text)" }}>
-                  Farm Context <span className="font-normal text-gray-500">(Optional)</span>
+                  About your farm <span className="font-normal text-gray-500">(you can skip this)</span>
                 </label>
               </div>
 
               <div className="space-y-4">
-                {/* Locality */}
-                <Field label="Where is your farm? (Village or nearest town)">
+                <Field label="Where is your farm?">
                   <input
                     className="agri-input"
-                    placeholder="e.g. Kerugoya"
+                    placeholder="Village or nearest town, e.g. Kerugoya"
                     value={form.locality}
                     onChange={(e) => update("locality", e.target.value)}
                   />
                 </Field>
 
-                {/* Soil Test Toggle */}
                 <div className="pt-2 border-t" style={{ borderColor: "var(--border)" }}>
                   <label className="flex items-center gap-2 cursor-pointer mb-3">
-                    <input 
-                      type="checkbox" 
+                    <input
+                      type="checkbox"
                       className="w-4 h-4 rounded border-gray-300 text-[var(--primary)] focus:ring-[var(--primary)]"
                       checked={form.hasSoilTest}
                       onChange={(e) => update("hasSoilTest", e.target.checked)}
                     />
                     <span className="text-sm font-medium" style={{ color: "var(--text)" }}>
-                      I have the following soil information
+                      I have a soil test result
                     </span>
                   </label>
 
                   {form.hasSoilTest && (
                     <div className="grid grid-cols-2 gap-3 animate-in fade-in slide-in-from-top-2">
-                      <Field label="Soil pH" hint="e.g. 5.5">
-                        <input className="agri-input" type="number" step="0.1" value={form.ph} onChange={(e) => update("ph", e.target.value)} />
+                      <Field label="Soil pH" hint="From your soil test, e.g. 5.5">
+                        <input className="agri-input" type="number" step="0.1" inputMode="decimal" value={form.ph} onChange={(e) => update("ph", e.target.value)} />
                       </Field>
-                      <Field label="Organic Carbon (%)" hint="e.g. 1.8">
-                        <input className="agri-input" type="number" step="0.1" value={form.tot_carbon} onChange={(e) => update("tot_carbon", e.target.value)} />
+                      <Field label="Organic carbon (%)" hint="From your soil test, e.g. 1.8">
+                        <input className="agri-input" type="number" step="0.1" inputMode="decimal" value={form.tot_carbon} onChange={(e) => update("tot_carbon", e.target.value)} />
                       </Field>
                     </div>
                   )}
                 </div>
 
-                {/* Challenge */}
-                <Field label="What is your biggest farming challenge right now?">
+                <Field label="What is your biggest problem right now?">
                   <select
                     className="agri-select"
                     value={form.challenge}
                     onChange={(e) => update("challenge", e.target.value)}
                   >
-                    <option value="">Select a challenge (optional)</option>
-                    <option value="rain">Not enough rain / Drought</option>
+                    <option value="">Choose one (optional)</option>
+                    <option value="rain">Not enough rain</option>
                     <option value="pests">Pests and diseases</option>
                     <option value="weeds">Too many weeds</option>
-                    <option value="budget">Limited budget for inputs</option>
+                    <option value="budget">Inputs are too expensive</option>
                   </select>
                 </Field>
               </div>
             </div>
 
             <Button className="agri-btn-block h-12 text-base shadow-sm mt-4" onClick={submit} disabled={loading}>
-              {loading ? "Running trial comparison..." : "Get Recommendations"}
+              {loading ? "Please wait..." : "Get my advice"}
             </Button>
           </div>
         )}

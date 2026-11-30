@@ -250,7 +250,7 @@ def explain_difference(X_top, X_next, top_n=3):
 
 
 def soil_context(ph, carbon, recommends_lime):
-    """Agronomy guidance from soil values. Clearly marked as not from the model."""
+    """Soil advice from general bean-growing guidelines, not from the trials."""
     messages = []
     try:
         ph_val = float(ph) if ph not in (None, '') else None
@@ -258,7 +258,7 @@ def soil_context(ph, carbon, recommends_lime):
         ph_val = None
         messages.append({
             'topic': 'soil_ph_error',
-            'message': 'Could not read the soil pH value. It was not used.',
+            'message': "We couldn't read the soil pH you entered.",
             'affectsPrediction': False,
         })
 
@@ -266,19 +266,17 @@ def soil_context(ph, carbon, recommends_lime):
         if not 3.0 <= ph_val <= 10.0:
             messages.append({
                 'topic': 'soil_ph_error',
-                'message': f'A soil pH of {ph_val:g} is outside the normal range for farm soils. Please check the test result.',
+                'message': 'That soil pH looks unusual. Please check your soil test result.',
                 'affectsPrediction': False,
             })
         elif ph_val < 5.5:
             messages.append({
                 'topic': 'soil_ph',
                 'message': (
-                    f'Your soil pH of {ph_val:g} is acidic. Beans prefer pH 5.8 to 6.5, and liming is '
-                    'generally advised below 5.5. '
-                    + ('This agrees with the package above, which includes lime.' if recommends_lime
-                       else 'The package above does not include lime because the model only learned from trial '
-                            'averages, so consider adding lime based on your soil test.')
-                    + ' This advice comes from agronomic guidelines, not from the model.'
+                    f'Your soil is acidic (pH {ph_val:g}). Beans grow best at pH 5.8 to 6.5, '
+                    'so adding lime usually helps. '
+                    + ('The advice above already includes lime.' if recommends_lime
+                       else 'Think about adding lime, even though it is not in the advice above.')
                 ),
                 'affectsPrediction': False,
             })
@@ -286,11 +284,9 @@ def soil_context(ph, carbon, recommends_lime):
             messages.append({
                 'topic': 'soil_ph',
                 'message': (
-                    f'Your soil pH of {ph_val:g} is not strongly acidic. '
-                    + ('The package above includes lime; with your pH you may not need it, so check with '
-                       'an extension officer before buying.' if recommends_lime
-                       else 'This fits the package above, which does not include lime.')
-                    + ' This advice comes from agronomic guidelines, not from the model.'
+                    f'Your soil pH ({ph_val:g}) is fine for beans.'
+                    + (' You may not need the lime in the advice above. Ask an extension officer before buying it.'
+                       if recommends_lime else '')
                 ),
                 'affectsPrediction': False,
             })
@@ -298,8 +294,7 @@ def soil_context(ph, carbon, recommends_lime):
     if carbon not in (None, ''):
         messages.append({
             'topic': 'soil_carbon',
-            'message': 'Your organic carbon value was recorded but not used: soil values made the model '
-                       'less accurate in testing, so it ranks packages without them.',
+            'message': 'We noted your organic carbon result, but it does not change this advice.',
             'affectsPrediction': False,
         })
     return messages
@@ -396,8 +391,7 @@ def recommend():
     inoc_text = friendly_inoculation(top['inoculation']).lower()
 
     summary = (
-        f"Using the selected variety ({display['market']}) and historical season ({season}), "
-        f"the model ranked this package highest out of {len(candidates)}: "
+        f"For {display['market']} beans in the {season}, BeanLink recommends: "
         f"{fert_text}, {lime_text}, and {inoc_text}."
     )
 
@@ -407,8 +401,8 @@ def recommend():
         contextMessages.append({
             "topic": "close_call",
             "message": (
-                "The top options are very close. The next best package scored almost the same, "
-                "so either is a reasonable choice. Price and availability can decide."
+                "The next option is almost as good as this one, so you can use either. "
+                "Choose the one that is cheaper or easier to find near you."
             ),
             "affectsPrediction": False,
         })
@@ -417,8 +411,8 @@ def recommend():
         contextMessages.append({
             "topic": "untested_package",
             "message": (
-                "This exact combination was not tested for this variety and season in the trials. "
-                "The model ranked it highly from related results, so treat it with extra caution."
+                "This exact mix was not tried in the trials for your beans and season, "
+                "so be a little more careful with it."
             ),
             "affectsPrediction": False,
         })
@@ -432,33 +426,32 @@ def recommend():
     if locality:
         contextMessages.append({
             "topic": "locality",
-            "message": f"Your farm location ({locality}) was recorded, but the model does not use location, "
-                       "so the ranking is the same everywhere.",
+            "message": "We noted your farm location. For now, the advice is the same for every area.",
             "affectsPrediction": False,
         })
 
     if challenge == "rain":
         contextMessages.append({
             "topic": "rainfall",
-            "message": "You indicated insufficient rainfall is a concern. This model does not assess current weather. Ensure the soil is moist before applying this fertilizer.",
+            "message": "If rain is a worry, make sure the soil is moist before you apply fertilizer.",
             "affectsPrediction": False
         })
     elif challenge == "pests":
         contextMessages.append({
             "topic": "pests",
-            "message": "You indicated pests are a concern. Ensure you use certified seeds and practice crop rotation alongside this fertilizer.",
+            "message": "To keep pests and diseases down, plant certified seed and rotate your crops.",
             "affectsPrediction": False
         })
     elif challenge == "weeds":
         contextMessages.append({
             "topic": "weeds",
-            "message": "You indicated weeds are a concern. Keep the field clear for the first 4-6 weeks to give the beans a strong start.",
+            "message": "Keep the field free of weeds for the first 4 to 6 weeks so your beans get a strong start.",
             "affectsPrediction": False
         })
     elif challenge == "budget":
         contextMessages.append({
             "topic": "budget",
-            "message": "You indicated budget is a concern. We recommend checking the current market price of these inputs before purchasing. Do not substitute lime or inoculant for fertilizer, as they serve different purposes.",
+            "message": "If money is tight, compare prices before you buy. Lime and inoculant cannot replace fertilizer.",
             "affectsPrediction": False
         })
 
@@ -502,8 +495,8 @@ def recommend():
             for _, r in runner_ups.iterrows()
         ],
         'disclaimer': (
-            "Your actual harvest will depend on your soil, "
-            "the weather, and how you manage the crop."
+            "Your harvest also depends on your soil, the rain "
+            "and how you care for your crop."
         ),
     })
 
