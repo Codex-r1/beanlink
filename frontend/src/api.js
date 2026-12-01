@@ -187,3 +187,9 @@ export const adminResolveReport = (id, action, reason) =>
     method: "PATCH",
     body: { action, reason },
   });
+  export async function sellerAdvance(txnId, action, details = {}) {
+  return request(`/orders/${txnId}/advance`, {      // keep your existing URL
+    method: "POST",                                  // and method
+    body: JSON.stringify({ action, ...details }),
+  });
+}

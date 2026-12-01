@@ -20,6 +20,9 @@ exports.getOrders = async (req, res) => {
       t.fulfillment_status,
       t.delivery_address,
       t.delivery_landmark,
+      t.pickup_point,
+      t.courier_name,
+      t.estimated_arrival,
       t.created_at,
       t.buyer_id,
       l.listing_id,
@@ -61,7 +64,7 @@ exports.getOrders = async (req, res) => {
     
     const orders = rows.map(r => {
       // Determine if the current user is the buyer or seller for this specific order
-      const isBuyer = r.buyer_id === userId;
+      const isBuyer = String(r.buyer_id) === String(userId);
       
       return {
         id: `ORD-${r.txn_id}`,
@@ -75,10 +78,15 @@ exports.getOrders = async (req, res) => {
         amount: r.total_amount,
         date: r.created_at,
         status: r.status,
+        paymentStatus: r.payment_status,
         fulfillmentMethod: r.fulfillment_method,
         fulfillmentStatus: r.fulfillment_status,
         deliveryAddress: r.delivery_address,
         deliveryLandmark: r.delivery_landmark,
+        // Used by the notification bell ("ready at …", "on the way with …")
+        pickupPoint: r.pickup_point || r.location,
+        courierName: r.courier_name,
+        estimatedArrival: r.estimated_arrival,
         // This is what your UI uses to show the right buttons!
         myRole: isBuyer ? "buyer" : "seller" 
       };
@@ -102,7 +110,13 @@ exports.getOne = async (req, res) => {
          t.payment_status, t.mpesa_receipt,
          t.fulfillment_method, t.fulfillment_status,
          t.delivery_address, t.delivery_landmark,
-         t.pickup_code, t.dispatched_at, t.delivered_at,
+         -- The pickup code proves the buyer collected the order, so only
+         -- the buyer may see it. The seller types in what the buyer shows.
+         CASE WHEN t.buyer_id = $2 THEN t.pickup_code END AS pickup_code,
+         t.dispatched_at, t.delivered_at,
+         t.pickup_point, t.pickup_hours, t.pickup_notes, t.pickup_contact_phone,
+         t.courier_type, t.courier_name, t.courier_phone, t.courier_vehicle,
+         t.estimated_arrival,
          t.buyer_id, buyer.full_name AS buyer_name, buyer.phone_number AS buyer_phone,
          l.listing_id, l.title, l.category, l.variety, l.location,
          l.seller_id, seller.full_name AS seller_name, seller.phone_number AS seller_phone,
@@ -159,19 +173,22 @@ exports.create = async (req, res) => {
   try {
     await client.query('BEGIN');
 
-    // Idempotency: is there a recent pending order from this buyer
-    // for this listing? If so, return it instead of creating a new one.
+    // Idempotency: is there a recent pending order from this buyer for this
+    // listing and the SAME quantity? If so, return it instead of creating a
+    // new one. (Matching the quantity matters: otherwise a buyer who changes
+    // the quantity and retries would be charged for the old amount.)
     const existing = await client.query(
       `SELECT t.txn_id, t.status, t.payment_status, t.total_amount
          FROM transactions t
          JOIN order_items oi ON oi.txn_id = t.txn_id
         WHERE t.buyer_id = $1
           AND oi.listing_id = $2
+          AND oi.quantity = $4
           AND t.status = 'pending'
           AND t.created_at > now() - ($3 || ' minutes')::interval
         ORDER BY t.created_at DESC
         LIMIT 1`,
-      [userId, listing_id, String(IDEMPOTENCY_WINDOW_MINUTES)]
+      [userId, listing_id, String(IDEMPOTENCY_WINDOW_MINUTES), Number(quantity)]
     );
 
     if (existing.rows.length > 0) {
@@ -197,7 +214,7 @@ exports.create = async (req, res) => {
       await client.query('ROLLBACK');
       return res.status(400).json({ error: 'Listing not available' });
     }
-    if (listing.seller_id === userId) {
+    if (String(listing.seller_id) === String(userId)) {
       await client.query('ROLLBACK');
       return res.status(400).json({ error: "You can't buy your own listing" });
     }
@@ -242,34 +259,54 @@ exports.create = async (req, res) => {
 /* ============================================================================
    PATCH /api/orders/:id/status
    ========================================================================== */
+// Order status is driven by payment (M-Pesa callback) and fulfillment
+// (seller-advance / confirm-receipt), so users cannot set it freely.
+// Previously either party could set any status, e.g. a buyer marking their
+// own unpaid order "completed". The only manual change allowed now is a buyer
+// cancelling their own order before paying, which returns the stock.
 exports.updateStatus = async (req, res) => {
   const { status } = req.body;
   if (!VALID_STATUSES.includes(status)) {
     return res.status(400).json({ error: 'Invalid status' });
   }
+  if (status !== 'cancelled') {
+    return res.status(400).json({ error: 'Order status changes automatically with payment and delivery' });
+  }
 
   const userId = req.user.user_id;
+  const client = await pool.connect();
 
   try {
-    const { rows } = await pool.query(
-      `UPDATE transactions t SET status = $1
-        WHERE t.txn_id = $2
-          AND (
-            t.buyer_id = $3
-            OR EXISTS (
-              SELECT 1 FROM order_items oi
-              JOIN listings l ON l.listing_id = oi.listing_id
-              WHERE oi.txn_id = t.txn_id AND l.seller_id = $3
-            )
-          )
-        RETURNING t.*`,
-      [status, req.params.id, userId]
+    await client.query('BEGIN');
+    const { rows } = await client.query(
+      `UPDATE transactions SET status = 'cancelled'
+        WHERE txn_id = $1 AND buyer_id = $2
+          AND status = 'pending'
+          AND COALESCE(payment_status::text, '') <> 'paid'
+        RETURNING *`,
+      [req.params.id, userId]
     );
-    if (rows.length === 0) return res.status(404).json({ error: 'Not found or not yours' });
+    if (rows.length === 0) {
+      await client.query('ROLLBACK');
+      return res.status(400).json({ error: 'Only your own unpaid orders can be cancelled' });
+    }
+
+    // Put the reserved quantity back on the listing.
+    await client.query(
+      `UPDATE listings l
+          SET quantity_available = l.quantity_available + oi.quantity
+         FROM order_items oi
+        WHERE oi.txn_id = $1 AND l.listing_id = oi.listing_id`,
+      [req.params.id]
+    );
+    await client.query('COMMIT');
     res.json({ order: rows[0] });
   } catch (err) {
+    await client.query('ROLLBACK');
     console.error('updateStatus order', err);
     res.status(500).json({ error: 'Failed to update order status' });
+  } finally {
+    client.release();
   }
 };
 
@@ -319,6 +356,15 @@ const generatePickupCode = () => {
   return code;
 };
 
+// Kenyan phone numbers: 07xxxxxxxx, 01xxxxxxxx, 2547xxxxxxxx or +2547xxxxxxxx
+const KE_PHONE = /^(\+?254|0)\d{9}$/;
+const cleanText = (v, max = 200) =>
+  typeof v === 'string' && v.trim() ? v.trim().slice(0, max) : null;
+const cleanPhone = (v) => {
+  const p = typeof v === 'string' ? v.replace(/[\s-]/g, '') : '';
+  return p || null;
+};
+
 exports.sellerAdvance = async (req, res) => {
   const userId = req.user.user_id;
   const { action } = req.body;
@@ -330,10 +376,12 @@ exports.sellerAdvance = async (req, res) => {
 
   try {
     const check = await pool.query(
-      `SELECT t.txn_id, t.fulfillment_method
+      `SELECT t.txn_id, t.fulfillment_method, t.fulfillment_status, t.payment_status,
+              t.pickup_code, seller.full_name AS seller_name, seller.phone_number AS seller_phone
          FROM transactions t
          JOIN order_items oi ON oi.txn_id = t.txn_id
          JOIN listings l ON l.listing_id = oi.listing_id
+         JOIN users seller ON seller.user_id = l.seller_id
         WHERE t.txn_id = $1 AND l.seller_id = $2`,
       [req.params.id, userId]
     );
@@ -341,32 +389,103 @@ exports.sellerAdvance = async (req, res) => {
       return res.status(404).json({ error: 'Order not found or not yours' });
     }
 
-    const method = check.rows[0].fulfillment_method;
+    const order = check.rows[0];
+    const method = order.fulfillment_method;
+
+    // Never prepare or send goods that have not been paid for, and never
+    // move a completed order backwards.
+    if (String(order.payment_status) !== 'paid') {
+      return res.status(400).json({ error: 'This order has not been paid yet' });
+    }
+    if (order.fulfillment_status === 'delivered') {
+      return res.status(400).json({ error: 'This order is already complete' });
+    }
+
+    // Fields saved with each action. Every update sets all of them, so
+    // unused ones stay NULL.
+    const fields = {
+      pickup_point: null, pickup_hours: null, pickup_notes: null, pickup_contact_phone: null,
+      courier_type: null, courier_name: null, courier_phone: null, courier_vehicle: null,
+      estimated_arrival: null,
+    };
     let pickupCode = null;
     let dispatchedAt = null;
 
     if (action === 'ready_for_pickup') {
       if (method !== 'pickup') return res.status(400).json({ error: 'This is not a pickup order' });
-      const { rows: [existing] } = await pool.query(
-        `SELECT pickup_code FROM transactions WHERE txn_id = $1`,
-        [req.params.id]
-      );
-      pickupCode = existing.pickup_code || generatePickupCode();
+
+      const pickupPoint = cleanText(req.body.pickup_point);
+      if (!pickupPoint) return res.status(400).json({ error: 'Please enter where the buyer should collect the order' });
+      const contactPhone = cleanPhone(req.body.pickup_contact_phone) || cleanPhone(order.seller_phone);
+      if (req.body.pickup_contact_phone && !KE_PHONE.test(contactPhone)) {
+        return res.status(400).json({ error: 'Please enter a valid contact phone number' });
+      }
+
+      Object.assign(fields, {
+        pickup_point: pickupPoint,
+        pickup_hours: cleanText(req.body.pickup_hours),
+        pickup_notes: cleanText(req.body.pickup_notes, 500),
+        pickup_contact_phone: contactPhone,
+      });
+      pickupCode = order.pickup_code || generatePickupCode();
     } else if (action === 'dispatched') {
       if (method !== 'delivery') return res.status(400).json({ error: 'This is not a delivery order' });
+
+      const isRider = req.body.courier_type === 'rider';
+      const courierName = isRider ? cleanText(req.body.courier_name, 100) : order.seller_name;
+      const courierPhone = isRider ? cleanPhone(req.body.courier_phone) : cleanPhone(order.seller_phone);
+      if (isRider && (!courierName || !courierPhone || !KE_PHONE.test(courierPhone))) {
+        return res.status(400).json({ error: "Please enter the rider's name and a valid phone number" });
+      }
+
+      const eta = req.body.estimated_arrival ? new Date(req.body.estimated_arrival) : null;
+      if (!eta || Number.isNaN(eta.getTime())) {
+        return res.status(400).json({ error: 'Please choose when the order should arrive' });
+      }
+      if (eta.getTime() < Date.now() - 5 * 60 * 1000) {
+        return res.status(400).json({ error: 'The arrival time must be in the future' });
+      }
+
+      Object.assign(fields, {
+        courier_type: isRider ? 'rider' : 'seller',
+        courier_name: courierName,
+        courier_phone: courierPhone,
+        courier_vehicle: isRider ? cleanText(req.body.courier_vehicle, 100) : null,
+        estimated_arrival: eta.toISOString(),
+      });
       dispatchedAt = new Date();
     }
+
+    // 'issue' only changes the status and keeps any details already saved.
+    const saveDetails = action !== 'issue';
 
     const { rows } = await pool.query(
       `UPDATE transactions
           SET fulfillment_status = $1::fulfillment_status_enum,
               pickup_code = COALESCE($2, pickup_code),
-              dispatched_at = COALESCE($3, dispatched_at)
+              dispatched_at = COALESCE($3, dispatched_at),
+              pickup_point         = CASE WHEN $5 THEN $6  ELSE pickup_point END,
+              pickup_hours         = CASE WHEN $5 THEN $7  ELSE pickup_hours END,
+              pickup_notes         = CASE WHEN $5 THEN $8  ELSE pickup_notes END,
+              pickup_contact_phone = CASE WHEN $5 THEN $9  ELSE pickup_contact_phone END,
+              courier_type         = CASE WHEN $5 THEN $10 ELSE courier_type END,
+              courier_name         = CASE WHEN $5 THEN $11 ELSE courier_name END,
+              courier_phone        = CASE WHEN $5 THEN $12 ELSE courier_phone END,
+              courier_vehicle      = CASE WHEN $5 THEN $13 ELSE courier_vehicle END,
+              estimated_arrival    = CASE WHEN $5 THEN $14::timestamptz ELSE estimated_arrival END
         WHERE txn_id = $4
-        RETURNING txn_id, fulfillment_status, pickup_code, dispatched_at`,
-      [action, pickupCode, dispatchedAt, req.params.id]
+        RETURNING txn_id, fulfillment_status, dispatched_at,
+                  pickup_point, pickup_hours, pickup_notes, pickup_contact_phone,
+                  courier_type, courier_name, courier_phone, courier_vehicle, estimated_arrival`,
+      [
+        action, pickupCode, dispatchedAt, req.params.id, saveDetails,
+        fields.pickup_point, fields.pickup_hours, fields.pickup_notes, fields.pickup_contact_phone,
+        fields.courier_type, fields.courier_name, fields.courier_phone, fields.courier_vehicle,
+        fields.estimated_arrival,
+      ]
     );
 
+    // pickup_code is not returned: it belongs to the buyer.
     res.json({ order: rows[0] });
   } catch (err) {
     console.error('sellerAdvance', err);
@@ -394,13 +513,27 @@ exports.buyerConfirm = async (req, res) => {
     
     if (!order) return res.status(404).json({ error: 'Order not found or not yours' });
 
+    if (order.fulfillment_status === 'delivered') {
+      return res.status(400).json({ error: 'This order is already complete' });
+    }
+
     if (order.fulfillment_method === 'pickup') {
-      if (!pickup_code || pickup_code.toUpperCase() !== (order.pickup_code || '').toUpperCase()) {
+      // Handover: the SELLER enters the code the buyer shows them. The buyer
+      // can see their own code, so letting the buyer submit it would let
+      // them mark an order collected without ever visiting the seller.
+      if (String(userId) !== String(order.seller_id)) {
+        return res.status(403).json({ error: 'The seller confirms pickup by entering your code.' });
+      }
+      if (order.fulfillment_status !== 'ready_for_pickup') {
+        return res.status(400).json({ error: 'Mark the order ready for pickup first' });
+      }
+      const entered = String(pickup_code || '').trim().toUpperCase();
+      if (!entered || entered !== String(order.pickup_code || '').toUpperCase()) {
         return res.status(400).json({ error: 'Incorrect pickup code' });
       }
     } else {
       // Delivery confirmation (only buyer should do this)
-      if (userId !== order.buyer_id) {
+      if (String(userId) !== String(order.buyer_id)) {
          return res.status(403).json({ error: 'Only the buyer can confirm delivery.' });
       }
       if (order.fulfillment_status !== 'dispatched') {
@@ -440,21 +573,28 @@ exports.getOrderReview = async (req, res) => {
 exports.createReview = async (req, res) => {
   // Get txn_id from the URL params, not the body
   const { txnId } = req.params; 
-  const { reviewee_id, rating, comment } = req.body;
+  const { comment } = req.body;
+  const rating = Number(req.body.rating);
   const reviewer_id = req.user.user_id;
 
-  if (!rating || rating < 1 || rating > 5) {
-    return res.status(400).json({ error: 'Rating must be between 1 and 5' });
+  if (!Number.isInteger(rating) || rating < 1 || rating > 5) {
+    return res.status(400).json({ error: 'Rating must be a whole number from 1 to 5' });
   }
 
   try {
-    // Check if order is delivered and buyer is the reviewer
+    // Check the order is delivered and the reviewer is its buyer. The seller
+    // being reviewed is taken from the order itself, not from the request,
+    // so a buyer cannot attach a review to some other user.
     const check = await pool.query(
-      `SELECT t.txn_id FROM transactions t 
-       WHERE t.txn_id = $1 AND t.buyer_id = $2 AND t.fulfillment_status = 'delivered'`,
+      `SELECT t.txn_id, l.seller_id
+         FROM transactions t
+         JOIN order_items oi ON oi.txn_id = t.txn_id
+         JOIN listings l ON l.listing_id = oi.listing_id
+        WHERE t.txn_id = $1 AND t.buyer_id = $2 AND t.fulfillment_status = 'delivered'
+        LIMIT 1`,
       [txnId, reviewer_id]
     );
-    
+
     if (check.rows.length === 0) {
       return res.status(403).json({ error: 'You can only review your own delivered orders.' });
     }
@@ -462,7 +602,7 @@ exports.createReview = async (req, res) => {
     const { rows } = await pool.query(
       `INSERT INTO reviews (txn_id, reviewer_id, reviewee_id, rating, comment)
        VALUES ($1, $2, $3, $4, $5) RETURNING *`,
-      [txnId, reviewer_id, reviewee_id, rating, comment]
+      [txnId, reviewer_id, check.rows[0].seller_id, rating, cleanText(comment, 1000)]
     );
     res.status(201).json({ review: rows[0] });
   } catch (err) {

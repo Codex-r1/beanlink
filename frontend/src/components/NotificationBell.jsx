@@ -2,7 +2,8 @@ import { useEffect, useRef, useState } from "react";
 import { Bell } from "lucide-react";
 import { getReportNotifications } from "../api";
 
-const POLL_MS = 45000;
+// Poll often enough that a status change shows up within half a minute.
+const POLL_MS = 30000;
 const RECENT_DAYS = 14;
 const storageKey = (userId) => `beanlink_order_alerts_${userId}`;
 
@@ -22,35 +23,126 @@ function writeSeen(userId, seen) {
   }
 }
 
+/*
+ * Orders can arrive in two shapes: the formatted list used by the Orders page
+ * (camelCase: rawId, myRole, fulfillmentStatus, counterpartyName …) or raw
+ * database rows (snake_case: txn_id, seller_id, fulfillment_status …).
+ * Normalise both so the alert rules only deal with one shape.
+ */
+function normaliseOrder(order, userId) {
+  const rawId = order.rawId ?? order.txn_id ?? order.id;
+  const sellerId = order.seller_id ?? order.sellerId;
+  const myRole =
+    order.myRole ??
+    order.role ??
+    (sellerId != null && String(sellerId) === String(userId) ? "seller" : "buyer");
+
+  return {
+    rawId,
+    label: order.id ?? order.txn_id,
+    myRole,
+    status: String(order.status || "").toLowerCase(),
+    paymentStatus: String(order.paymentStatus ?? order.payment_status ?? "").toLowerCase(),
+    fulfillmentStatus: order.fulfillmentStatus ?? order.fulfillment_status ?? null,
+    fulfillmentMethod: order.fulfillmentMethod ?? order.fulfillment_method ?? null,
+    item: order.item ?? order.title ?? "your order",
+    pickupPoint: order.pickupPoint ?? order.pickup_point ?? null,
+    courierName: order.courierName ?? order.courier_name ?? null,
+    eta: order.estimatedArrival ?? order.estimated_arrival ?? null,
+    counterparty: order.counterpartyName ?? order.counterparty_name ?? order.counterparty ?? "",
+    time: new Date(
+      order.updatedAt ?? order.updated_at ??
+      order.deliveredAt ?? order.delivered_at ??
+      order.dispatchedAt ?? order.dispatched_at ??
+      order.created_at ?? order.date
+    ).getTime(),
+    createdAt: new Date(order.created_at ?? order.date).getTime(),
+  };
+}
+
+// Whether the order has been paid. Lists that do not carry a payment field
+// fall back to the order status, where "pending" means not yet paid.
+function isPaid(o) {
+  if (o.paymentStatus) return o.paymentStatus === "paid";
+  return o.status !== "pending" && o.status !== "cancelled" && o.status !== "failed";
+}
+
+function alertFor(o) {
+  if (o.myRole === "seller") {
+    if (o.fulfillmentStatus === "awaiting_seller" && isPaid(o)) {
+      return {
+        title: "New order received",
+        body: `${o.item}${o.counterparty ? ` from ${o.counterparty}` : ""}. Paid and waiting for you.`,
+      };
+    }
+    // Orders without fulfillment details yet still announce themselves once paid.
+    if (!o.fulfillmentStatus && isPaid(o)) {
+      return {
+        title: "New order received",
+        body: `${o.item}${o.counterparty ? ` from ${o.counterparty}` : ""}`,
+      };
+    }
+    if (o.fulfillmentStatus === "delivered" && o.fulfillmentMethod === "delivery") {
+      return {
+        title: "Delivery confirmed",
+        body: `${o.counterparty || "The buyer"} confirmed receiving ${o.item}.`,
+      };
+    }
+    return null;
+  }
+
+  // Buyer side
+  if (o.fulfillmentStatus === "ready_for_pickup") {
+    return {
+      title: "Ready for pickup",
+      body: `${o.item} is ready${o.pickupPoint ? ` at ${o.pickupPoint}` : ""}. Show your pickup code to ${o.counterparty || "the seller"} when you collect it.`,
+    };
+  }
+  if (o.fulfillmentStatus === "dispatched") {
+    const eta = o.eta ? new Date(o.eta) : null;
+    const etaText = eta && !Number.isNaN(eta.getTime())
+      ? `, expected ${eta.toLocaleString("en-KE", { weekday: "short", hour: "numeric", minute: "2-digit" })}`
+      : "";
+    return {
+      title: "Out for delivery",
+      body: `${o.item} is on the way${o.courierName ? ` with ${o.courierName}` : o.counterparty ? ` from ${o.counterparty}` : ""}${etaText}. Open the order for their phone number.`,
+    };
+  }
+  if (o.fulfillmentStatus === "delivered") {
+    return {
+      title: "Order completed",
+      body: `${o.item} has been marked as received.`,
+    };
+  }
+  return null;
+}
+
 function deriveOrderAlerts(orders, userId, seen) {
   const cutoff = Date.now() - RECENT_DAYS * 86400000;
   const alerts = [];
 
-  for (const order of orders) {
-    const id = order.id ?? order.txn_id;
-    const status = String(order.status || "").toLowerCase();
-    const time = new Date(order.created_at ?? order.date).getTime();
-    const isSeller = order.seller_id
-      ? String(order.seller_id) === String(userId)
-      : order.role === "seller";
+  for (const raw of orders) {
+    const o = normaliseOrder(raw, userId);
+    if (o.rawId == null || o.createdAt < cutoff) continue;
 
-    if (id == null || !status || time < cutoff) continue;
-    if (isSeller ? status !== "pending" : status === "pending") continue;
+    const alert = alertFor(o);
+    if (!alert) continue;
 
-    const item = order.item ?? order.title ?? "your order";
-    const counterparty = order.counterparty ?? order.counterparty_name ?? "";
+    // The state an alert belongs to. When the fulfillment status moves on,
+    // the state changes and the alert shows as unread again.
+    const state = `${o.fulfillmentStatus || "none"}|${isPaid(o) ? "paid" : "unpaid"}`;
+    const id = `order:${o.rawId}`;
 
     alerts.push({
       id,
-      key: `order:${id}:${status}`,
-      status,
-      unread: seen[id] !== status,
-      time,
-      title: isSeller ? "New order received" : "Order update",
-      body: isSeller
-        ? `${item}${counterparty ? ` from ${counterparty}` : ""}`
-        : `${item} is now ${status}`,
-      page: "orders",
+      key: `${id}:${state}`,
+      status: state,
+      unread: seen[id] !== state,
+      time: Number.isFinite(o.time) ? o.time : o.createdAt,
+      title: alert.title,
+      body: alert.body,
+      page: "order-detail",
+      item: { orderId: o.rawId },
     });
   }
 
@@ -101,6 +193,7 @@ function useAlerts(user, loadOrders) {
   const [orderAlerts, setOrderAlerts] = useState([]);
   const [reportAlerts, setReportAlerts] = useState([]);
   const loadOrdersRef = useRef(loadOrders);
+  const refreshRef = useRef(() => {});
   const seenRef = useRef({});
   const userId = user?.user_id;
   const isAdmin = user?.role === "admin";
@@ -124,7 +217,10 @@ function useAlerts(user, loadOrders) {
 
       try {
         const [ordersResult, reportsResult] = await Promise.allSettled([
-          Promise.resolve().then(() => loadOrdersRef.current()),
+          // Admins do not buy or sell, so they only get report alerts.
+          isAdmin
+            ? Promise.resolve([])
+            : Promise.resolve().then(() => loadOrdersRef.current()),
           Promise.resolve().then(() => getReportNotifications()),
         ]);
 
@@ -156,14 +252,18 @@ function useAlerts(user, loadOrders) {
       if (document.visibilityState === "visible") refresh();
     }
 
+    refreshRef.current = refresh;
     refresh();
     const timer = setInterval(refreshWhenVisible, POLL_MS);
     document.addEventListener("visibilitychange", refreshWhenVisible);
+    window.addEventListener("focus", refreshWhenVisible);
 
     return () => {
       cancelled = true;
+      refreshRef.current = () => {};
       clearInterval(timer);
       document.removeEventListener("visibilitychange", refreshWhenVisible);
+      window.removeEventListener("focus", refreshWhenVisible);
     };
   }, [userId, isAdmin]);
 
@@ -195,11 +295,12 @@ function useAlerts(user, loadOrders) {
     alerts,
     unreadCount: alerts.filter((alert) => alert.unread).length,
     markRead,
+    refresh: () => refreshRef.current(),
   };
 }
 
 export default function NotificationBell({ user, loadOrders, goto }) {
-  const { alerts, unreadCount, markRead } = useAlerts(user, loadOrders);
+  const { alerts, unreadCount, markRead, refresh } = useAlerts(user, loadOrders);
   const [open, setOpen] = useState(false);
   const ref = useRef(null);
 
@@ -225,12 +326,18 @@ export default function NotificationBell({ user, loadOrders, goto }) {
     };
   }, [open]);
 
+  function toggle() {
+    // Check for new alerts the moment the bell is opened.
+    if (!open) refresh();
+    setOpen((previous) => !previous);
+  }
+
   function selectAlert(alert) {
     markRead([alert]);
     if (!alert.page) return;
 
     setOpen(false);
-    goto(alert.page);
+    goto(alert.page, alert.item);
   }
 
   return (
@@ -240,7 +347,7 @@ export default function NotificationBell({ user, loadOrders, goto }) {
         className="relative p-1"
         aria-label={`Notifications${unreadCount ? `, ${unreadCount} unread` : ""}`}
         aria-expanded={open}
-        onClick={() => setOpen((previous) => !previous)}
+        onClick={toggle}
         style={{ background: "transparent", border: "none", cursor: "pointer" }}
       >
         <Bell size={19} style={{ color: "var(--text-muted)" }} />
@@ -303,7 +410,7 @@ export default function NotificationBell({ user, loadOrders, goto }) {
                       className={
                         alert.page === null
                           ? "text-xs whitespace-pre-wrap break-words"
-                          : "text-xs truncate"
+                          : "text-xs"
                       }
                       style={{ color: "var(--text-muted)" }}
                     >

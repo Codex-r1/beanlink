@@ -14,4 +14,5 @@ router.patch('/orders/:id/confirm-receipt', auth, ctrl.buyerConfirm);
 router.get('/orders/:txnId/review', auth, ctrl.getOrderReview);
 router.post('/orders/:txnId/review', auth, ctrl.createReview);
 router.get('/sellers/:sellerId/rating', ctrl.getSellerRating);
+
 module.exports = router;

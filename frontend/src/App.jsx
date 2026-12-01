@@ -2289,6 +2289,107 @@ function ProduceDetail({ item, goto, guest = false, user, backToMarketplace }) {
 /* ============================================================================
    ORDER DETAIL — full post-payment tracking and fulfillment
    ========================================================================== */
+/* ----------------------------------------------------------------------------
+   Fulfillment details: where to collect, or who is delivering and when.
+
+   The seller fills these in when they mark an order ready or dispatched.
+   If the backend does not store them yet, sensible fallbacks are shown:
+   the listing's location for pickup, and the seller as the courier.
+   -------------------------------------------------------------------------- */
+const KE_PHONE = /^(\+?254|0)\d{9}$/;
+const cleanPhone = (v) => String(v || "").replace(/[\s-]/g, "");
+
+function fulfillmentDetails(order) {
+  const courierName = order.courier_name || null;
+  return {
+    pickupPoint: order.pickup_point || order.location || null,
+    pickupHours: order.pickup_hours || null,
+    pickupNotes: order.pickup_notes || null,
+    pickupPhone: order.pickup_contact_phone || order.seller_phone || null,
+    courierIsRider: order.courier_type === "rider" || (!!courierName && order.courier_type !== "seller"),
+    courierName: courierName || order.seller_name || null,
+    courierPhone: order.courier_phone || order.seller_phone || null,
+    courierVehicle: order.courier_vehicle || null,
+    eta: order.estimated_arrival ? new Date(order.estimated_arrival) : null,
+  };
+}
+
+function fmtWhen(date) {
+  if (!date || Number.isNaN(date.getTime())) return "—";
+  return date.toLocaleString("en-KE", {
+    weekday: "short", day: "numeric", month: "short", hour: "numeric", minute: "2-digit",
+  });
+}
+
+// Default arrival time for the dispatch form: three hours from now, on the hour.
+function defaultEta() {
+  const d = new Date(Date.now() + 3 * 3600000);
+  d.setMinutes(0, 0, 0);
+  const p = (n) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}T${p(d.getHours())}:00`;
+}
+
+const PhoneLink = ({ phone }) =>
+  phone ? (
+    <a href={`tel:${cleanPhone(phone)}`} className="mono font-semibold underline" style={{ color: "var(--primary)" }}>
+      {phone}
+    </a>
+  ) : (
+    <span style={{ color: "var(--text-faint)" }}>—</span>
+  );
+
+const DetailRow = ({ icon: Icon, label, children }) => (
+  <div className="flex items-start gap-3 text-sm">
+    <Icon size={16} className="shrink-0 mt-0.5" style={{ color: "var(--primary)" }} />
+    <div className="min-w-0">
+      <div className="text-xs" style={{ color: "var(--text-faint)" }}>{label}</div>
+      <div className="break-words">{children}</div>
+    </div>
+  </div>
+);
+
+// Paid → Ready/On the way → Collected/Delivered
+function FulfillmentProgress({ order }) {
+  const isDelivery = order.fulfillment_method === "delivery";
+  const steps = isDelivery
+    ? ["Paid", "On the way", "Delivered"]
+    : ["Paid", "Ready to collect", "Collected"];
+  const reached = {
+    awaiting_seller: 1,
+    ready_for_pickup: 2,
+    dispatched: 2,
+    delivered: 3,
+  }[order.fulfillment_status] ?? (order.payment_status === "paid" ? 1 : 0);
+
+  return (
+    <ol className="flex items-center gap-2 mb-5" aria-label="Order progress">
+      {steps.map((label, i) => {
+        const done = i < reached;
+        return (
+          <li key={label} className="flex-1 flex items-center gap-2 min-w-0">
+            <span
+              className="w-6 h-6 rounded-full flex items-center justify-center text-xs font-bold shrink-0"
+              style={{
+                background: done ? "var(--primary)" : "var(--surface-alt)",
+                color: done ? "#fff" : "var(--text-faint)",
+                border: done ? "none" : "1px solid var(--border)",
+              }}
+            >
+              {done ? <CheckCircle2 size={14} /> : i + 1}
+            </span>
+            <span className="text-xs font-semibold truncate" style={{ color: done ? "var(--text)" : "var(--text-faint)" }}>
+              {label}
+            </span>
+            {i < steps.length - 1 && (
+              <span className="flex-1 h-px" style={{ background: done ? "var(--primary)" : "var(--border)" }} />
+            )}
+          </li>
+        );
+      })}
+    </ol>
+  );
+}
+
 function OrderDetail({ orderId, goto, user }) {
   const { push } = useToast();
   const { confirm, open } = useModal();
@@ -2296,7 +2397,17 @@ function OrderDetail({ orderId, goto, user }) {
   const [loading, setLoading] = useState(true);
   const [pickupInput, setPickupInput] = useState("");
   const [working, setWorking] = useState(false);
-  
+
+  // What the seller fills in before marking the order ready or dispatched
+  const [readyForm, setReadyForm] = useState({
+    pickup_point: "", pickup_hours: "", pickup_notes: "", pickup_contact_phone: "",
+  });
+  const [dispatchForm, setDispatchForm] = useState({
+    courier_type: "seller", courier_name: "", courier_phone: "", courier_vehicle: "",
+    estimated_arrival: defaultEta(),
+  });
+  const [formError, setFormError] = useState("");
+
   // Review states
   const [rating, setRating] = useState(5);
   const [comment, setComment] = useState("");
@@ -2334,10 +2445,22 @@ function OrderDetail({ orderId, goto, user }) {
     checkReview();
   }, [order, isBuyer]);
 
+  // Prefill the seller's forms from the listing once the order loads.
+  useEffect(() => {
+    if (!order) return;
+    setReadyForm((f) => ({
+      ...f,
+      pickup_point: f.pickup_point || order.pickup_point || order.location || "",
+      pickup_contact_phone: f.pickup_contact_phone || order.pickup_contact_phone || order.seller_phone || "",
+    }));
+  }, [order]);
+
   if (loading) return <PageSkeleton rows={2} />;
   if (!order) return null;
 
-  const methodLabel = order.fulfillment_method === "delivery" ? "Delivery" : "Pickup";
+  const details = fulfillmentDetails(order);
+  const isDelivery = order.fulfillment_method === "delivery";
+
   const statusLabels = {
     awaiting_seller: "Awaiting seller",
     ready_for_pickup: "Ready for pickup",
@@ -2347,25 +2470,67 @@ function OrderDetail({ orderId, goto, user }) {
   };
   const statusLabel = statusLabels[order.fulfillment_status] || order.fulfillment_status;
 
-  const sellerAction = async (action, label, confirmOpts) => {
-    const ok = await confirm(confirmOpts || {
-      tone: "info",
-      title: label,
-      body: "Are you sure?",
-      confirmLabel: "Yes",
-      cancelLabel: "Cancel",
-    });
+  const sellerAction = async (action, confirmOpts, extra) => {
+    const ok = await confirm(confirmOpts);
     if (!ok) return;
     setWorking(true);
     try {
-      await sellerAdvance(order.txn_id, action);
-      push(`Order marked as ${action.replace(/_/g, " ")}`, "green");
+      await sellerAdvance(order.txn_id, action, extra);
+      push(action === "dispatched" ? "Order dispatched. The buyer has been notified." : "Order ready. The buyer has been notified.", "green");
       load();
     } catch (err) {
       push(err.message || "Failed to update", "red");
     } finally {
       setWorking(false);
     }
+  };
+
+  const markReady = () => {
+    const f = readyForm;
+    if (!f.pickup_point.trim()) return setFormError("Tell the buyer where to collect the order.");
+    if (f.pickup_contact_phone && !KE_PHONE.test(cleanPhone(f.pickup_contact_phone))) {
+      return setFormError("Enter a valid phone number, e.g. 0712345678.");
+    }
+    setFormError("");
+    sellerAction("ready_for_pickup", {
+      tone: "info",
+      title: "Mark ready for pickup?",
+      body: `The buyer will be told to collect from ${f.pickup_point.trim()}${f.pickup_hours.trim() ? ` (${f.pickup_hours.trim()})` : ""} and to show you their pickup code.`,
+      confirmLabel: "Mark ready",
+      cancelLabel: "Cancel",
+    }, {
+      pickup_point: f.pickup_point.trim(),
+      pickup_hours: f.pickup_hours.trim() || null,
+      pickup_notes: f.pickup_notes.trim() || null,
+      pickup_contact_phone: cleanPhone(f.pickup_contact_phone) || null,
+    });
+  };
+
+  const markDispatched = () => {
+    const f = dispatchForm;
+    const isRider = f.courier_type === "rider";
+    if (isRider && !f.courier_name.trim()) return setFormError("Enter the rider's or driver's name.");
+    if (isRider && !KE_PHONE.test(cleanPhone(f.courier_phone))) {
+      return setFormError("Enter the rider's phone number, e.g. 0712345678.");
+    }
+    const eta = new Date(f.estimated_arrival);
+    if (!f.estimated_arrival || Number.isNaN(eta.getTime())) return setFormError("Choose when the order should arrive.");
+    if (eta.getTime() < Date.now() - 5 * 60000) return setFormError("The arrival time must be in the future.");
+    setFormError("");
+    const who = isRider ? f.courier_name.trim() : "you";
+    sellerAction("dispatched", {
+      tone: "info",
+      title: "Mark as dispatched?",
+      body: `The buyer will see that ${who === "you" ? "you are" : `${who} is`} delivering it, expected ${fmtWhen(eta)}.`,
+      confirmLabel: "Mark dispatched",
+      cancelLabel: "Cancel",
+    }, {
+      courier_type: f.courier_type,
+      courier_name: isRider ? f.courier_name.trim() : order.seller_name || null,
+      courier_phone: isRider ? cleanPhone(f.courier_phone) : order.seller_phone || null,
+      courier_vehicle: isRider ? f.courier_vehicle.trim() || null : null,
+      estimated_arrival: eta.toISOString(),
+    });
   };
 
   // Pickup: the seller enters the code the buyer shows them at collection.
@@ -2458,102 +2623,186 @@ function OrderDetail({ orderId, goto, user }) {
         </div>
       </div>
 
-      {/* Fulfillment summary */}
+      {/* Fulfillment */}
       <div className="agri-card p-5 mb-4">
-        <h3 className="font-semibold mb-4">Fulfillment</h3>
+        <div className="flex items-center justify-between gap-3 mb-4">
+          <h3 className="font-semibold">{isDelivery ? "Delivery" : "Pickup"}</h3>
+          <Badge tone={order.fulfillment_status === "delivered" ? "green" : "blue"}>{statusLabel}</Badge>
+        </div>
 
-        <div className="grid grid-cols-2 gap-4 text-sm mb-4">
-          <div>
-            <div className="text-xs mb-1" style={{ color: "var(--text-faint)" }}>Method</div>
-            <div className="font-semibold">{methodLabel}</div>
-          </div>
-          <div>
-            <div className="text-xs mb-1" style={{ color: "var(--text-faint)" }}>Status</div>
-            <Badge tone={order.fulfillment_status === "delivered" ? "green" : "blue"}>
-              {statusLabel}
-            </Badge>
-          </div>
-          {order.fulfillment_method === "pickup" && (
-            <div className="col-span-2">
-              <div className="text-xs mb-1" style={{ color: "var(--text-faint)" }}>Pickup from</div>
-              <div className="font-semibold flex items-center gap-1">
-                <MapPin size={13} />{order.location || "—"}
-              </div>
+        <FulfillmentProgress order={order} />
+
+        {/* ---------- PICKUP: where and when to collect ---------- */}
+        {!isDelivery && (
+          <div className="p-4 rounded-lg mb-4 space-y-3" style={{ background: "var(--surface-alt)" }}>
+            <div className="text-sm font-semibold">
+              {isBuyer ? "Where to collect your order" : "Pickup point"}
             </div>
-          )}
-          {order.fulfillment_method === "delivery" && (
-            <>
-              <div className="col-span-2">
-                <div className="text-xs mb-1" style={{ color: "var(--text-faint)" }}>Delivery address</div>
-                <div className="font-semibold">{order.delivery_address || "—"}</div>
-              </div>
-              {order.delivery_landmark && (
-                <div className="col-span-2">
-                  <div className="text-xs mb-1" style={{ color: "var(--text-faint)" }}>Landmark</div>
-                  <div>{order.delivery_landmark}</div>
-                </div>
-              )}
-            </>
-          )}
-        </div>
-
-        {/* Counterparty */}
-        <div className="p-3 rounded mb-4"
-             style={{ background: "var(--surface-alt)", fontSize: 13 }}>
-          <div className="text-xs mb-0.5" style={{ color: "var(--text-faint)" }}>
-            {isBuyer ? "Seller" : "Buyer"}
-          </div>
-          <div className="font-semibold">
-            {isBuyer ? order.seller_name : order.buyer_name}
-          </div>
-          <div className="mono text-xs" style={{ color: "var(--text-muted)" }}>
-            {(isBuyer ? order.seller_phone : order.buyer_phone) || "—"}
-          </div>
-        </div>
-
-        {/* Seller actions */}
-        {isSeller && order.fulfillment_status === "awaiting_seller" && (
-          <div className="flex gap-2">
-            {order.fulfillment_method === "pickup" ? (
-              <Button
-                className="agri-btn-block"
-                disabled={working}
-                onClick={() => sellerAction("ready_for_pickup", "Mark ready for pickup?", {
-                  tone: "info",
-                  title: "Mark ready for pickup?",
-                  body: "The buyer will see a pickup code they'll show you on collection.",
-                  confirmLabel: "Mark ready",
-                  cancelLabel: "Cancel",
-                })}
-              >
-                Mark ready for pickup
-              </Button>
-            ) : (
-              <Button
-                className="agri-btn-block"
-                disabled={working}
-                onClick={() => sellerAction("dispatched", "Mark as dispatched?", {
-                  tone: "info",
-                  title: "Mark as dispatched?",
-                  body: "The buyer will be notified that the order is on the way.",
-                  confirmLabel: "Mark dispatched",
-                  cancelLabel: "Cancel",
-                })}
-              >
-                Mark as dispatched
-              </Button>
+            <DetailRow icon={MapPin} label="Pickup at">
+              <span className="font-semibold">{details.pickupPoint || "The seller will confirm the pickup point"}</span>
+            </DetailRow>
+            {details.pickupHours && (
+              <DetailRow icon={Clock} label="When to collect">{details.pickupHours}</DetailRow>
+            )}
+            {details.pickupNotes && (
+              <DetailRow icon={Info} label="Directions">{details.pickupNotes}</DetailRow>
+            )}
+            <DetailRow icon={Users} label="Contact">
+              {order.seller_name || "Seller"} · <PhoneLink phone={details.pickupPhone} />
+            </DetailRow>
+            {isBuyer && order.fulfillment_status === "awaiting_seller" && (
+              <p className="text-xs pt-1" style={{ color: "var(--text-muted)" }}>
+                The seller is preparing your order. Please wait for the "ready" notification before you go.
+              </p>
             )}
           </div>
         )}
-        
+
+        {/* ---------- DELIVERY: who is bringing it and when ---------- */}
+        {isDelivery && (
+          <div className="p-4 rounded-lg mb-4 space-y-3" style={{ background: "var(--surface-alt)" }}>
+            <div className="text-sm font-semibold">Delivery details</div>
+            <DetailRow icon={MapPin} label="Delivering to">
+              <span className="font-semibold">{order.delivery_address || "—"}</span>
+              {order.delivery_landmark && <span style={{ color: "var(--text-muted)" }}> · near {order.delivery_landmark}</span>}
+            </DetailRow>
+
+            {["dispatched", "delivered"].includes(order.fulfillment_status) ? (
+              <>
+                <DetailRow icon={Package} label={details.courierIsRider ? "Delivered by (rider)" : "Delivered by"}>
+                  <span className="font-semibold">{details.courierName || "The seller"}</span>
+                  {!details.courierIsRider && <span style={{ color: "var(--text-muted)" }}> (the seller)</span>}
+                  {details.courierVehicle && <span style={{ color: "var(--text-muted)" }}> · {details.courierVehicle}</span>}
+                </DetailRow>
+                <DetailRow icon={Receipt} label="Phone">
+                  <PhoneLink phone={details.courierPhone} />
+                </DetailRow>
+                {details.eta && order.fulfillment_status === "dispatched" && (
+                  <DetailRow icon={Clock} label="Expected arrival">
+                    <span className="font-semibold">{fmtWhen(details.eta)}</span>
+                    {details.eta.getTime() < Date.now() && (
+                      <span className="block text-xs mt-0.5" style={{ color: "var(--amber)" }}>
+                        Running late? Call {details.courierIsRider ? "the rider" : "the seller"} on the number above.
+                      </span>
+                    )}
+                  </DetailRow>
+                )}
+              </>
+            ) : (
+              <p className="text-xs" style={{ color: "var(--text-muted)" }}>
+                {isBuyer
+                  ? "When the seller sends your order, you'll see who is delivering it, their phone number and when to expect it."
+                  : "Add the delivery details below when you send the order."}
+              </p>
+            )}
+          </div>
+        )}
+
+        {/* Counterparty */}
+        <div className="p-3 rounded mb-4" style={{ border: "1px solid var(--border)", fontSize: 13 }}>
+          <div className="text-xs mb-0.5" style={{ color: "var(--text-faint)" }}>
+            {isBuyer ? "Seller" : "Buyer"}
+          </div>
+          <div className="font-semibold">{isBuyer ? order.seller_name : order.buyer_name}</div>
+          <PhoneLink phone={isBuyer ? order.seller_phone : order.buyer_phone} />
+        </div>
+
+        {/* ---------- SELLER: prepare the order ---------- */}
+        {isSeller && order.fulfillment_status === "awaiting_seller" && !isDelivery && (
+          <div className="space-y-3 p-4 rounded-lg border" style={{ borderColor: "var(--border)" }}>
+            <h4 className="font-bold text-sm">Tell the buyer where to collect</h4>
+            <Field label="Pickup point" hint="Shop, market or landmark the buyer can find">
+              <input className="agri-input" value={readyForm.pickup_point}
+                onChange={(e) => setReadyForm((f) => ({ ...f, pickup_point: e.target.value }))}
+                placeholder="e.g. Mama Njeri Agrovet, Kerugoya town" />
+            </Field>
+            <div className="grid sm:grid-cols-2 gap-3">
+              <Field label="When to collect (optional)">
+                <input className="agri-input" value={readyForm.pickup_hours}
+                  onChange={(e) => setReadyForm((f) => ({ ...f, pickup_hours: e.target.value }))}
+                  placeholder="e.g. Mon–Sat, 8am–5pm" />
+              </Field>
+              <Field label="Contact phone">
+                <input className="agri-input" inputMode="tel" value={readyForm.pickup_contact_phone}
+                  onChange={(e) => setReadyForm((f) => ({ ...f, pickup_contact_phone: e.target.value }))}
+                  placeholder="0712 345 678" />
+              </Field>
+            </div>
+            <Field label="Directions (optional)">
+              <input className="agri-input" value={readyForm.pickup_notes}
+                onChange={(e) => setReadyForm((f) => ({ ...f, pickup_notes: e.target.value }))}
+                placeholder="e.g. Opposite the bus stage, ask for Peter" />
+            </Field>
+            {formError && <p className="text-sm" role="alert" style={{ color: "var(--red)" }}>{formError}</p>}
+            <Button className="agri-btn-block" disabled={working} onClick={markReady}>
+              {working ? "Saving…" : "Mark ready for pickup"}
+            </Button>
+          </div>
+        )}
+
+        {isSeller && order.fulfillment_status === "awaiting_seller" && isDelivery && (
+          <div className="space-y-3 p-4 rounded-lg border" style={{ borderColor: "var(--border)" }}>
+            <h4 className="font-bold text-sm">Delivery details for the buyer</h4>
+            <div className="grid grid-cols-2 gap-2">
+              {[
+                { id: "seller", label: "I'm delivering it" },
+                { id: "rider", label: "A rider or driver" },
+              ].map((opt) => {
+                const active = dispatchForm.courier_type === opt.id;
+                return (
+                  <button key={opt.id} type="button"
+                    onClick={() => setDispatchForm((f) => ({ ...f, courier_type: opt.id }))}
+                    className="p-2.5 rounded border text-sm font-semibold"
+                    style={{
+                      borderColor: active ? "var(--primary)" : "var(--border)",
+                      background: active ? "var(--primary-soft)" : "var(--surface)",
+                      color: active ? "var(--primary-dark)" : "var(--text)",
+                    }}>
+                    {opt.label}
+                  </button>
+                );
+              })}
+            </div>
+            {dispatchForm.courier_type === "rider" && (
+              <>
+                <div className="grid sm:grid-cols-2 gap-3">
+                  <Field label="Rider or driver name">
+                    <input className="agri-input" value={dispatchForm.courier_name}
+                      onChange={(e) => setDispatchForm((f) => ({ ...f, courier_name: e.target.value }))}
+                      placeholder="e.g. Brian Otieno" />
+                  </Field>
+                  <Field label="Their phone number">
+                    <input className="agri-input" inputMode="tel" value={dispatchForm.courier_phone}
+                      onChange={(e) => setDispatchForm((f) => ({ ...f, courier_phone: e.target.value }))}
+                      placeholder="0712 345 678" />
+                  </Field>
+                </div>
+                <Field label="Vehicle (optional)">
+                  <input className="agri-input" value={dispatchForm.courier_vehicle}
+                    onChange={(e) => setDispatchForm((f) => ({ ...f, courier_vehicle: e.target.value }))}
+                    placeholder="e.g. Boda boda, KMEA 123B" />
+                </Field>
+              </>
+            )}
+            <Field label="Expected arrival">
+              <input className="agri-input" type="datetime-local" value={dispatchForm.estimated_arrival}
+                onChange={(e) => setDispatchForm((f) => ({ ...f, estimated_arrival: e.target.value }))} />
+            </Field>
+            {formError && <p className="text-sm" role="alert" style={{ color: "var(--red)" }}>{formError}</p>}
+            <Button className="agri-btn-block" disabled={working} onClick={markDispatched}>
+              {working ? "Saving…" : "Mark as dispatched"}
+            </Button>
+          </div>
+        )}
+
         {/* SELLER confirmation for pickup */}
         {isSeller && order.fulfillment_status === "ready_for_pickup" && (
           <div className="space-y-3 mt-4 p-4 rounded-lg border" style={{ borderColor: "var(--primary-soft-border)", background: "var(--primary-soft)" }}>
-            <h4 className="font-bold text-sm" style={{ color: "var(--primary-dark)" }}>Confirm Handover</h4>
+            <h4 className="font-bold text-sm" style={{ color: "var(--primary-dark)" }}>Confirm handover</h4>
             <p className="text-xs" style={{ color: "var(--primary-dark)" }}>
-              Ask the buyer for their 6-digit pickup code and enter it below to complete the order.
+              When the buyer arrives, ask for their pickup code and enter it here to complete the order.
             </p>
-            <Field label="Enter Buyer's Pickup Code">
+            <Field label="Buyer's pickup code">
               <input
                 className="agri-input mono"
                 value={pickupInput}
@@ -2563,13 +2812,13 @@ function OrderDetail({ orderId, goto, user }) {
               />
             </Field>
             <Button className="agri-btn-block" disabled={working || pickupInput.length < 4} onClick={confirmReceipt}>
-              {working ? "Confirming…" : "Confirm Handover"}
+              {working ? "Confirming…" : "Confirm handover"}
             </Button>
           </div>
         )}
-        
-        {/* Buyer confirmation */}
-        {isBuyer && order.fulfillment_method === "pickup" && order.pickup_code && order.fulfillment_status !== "delivered" && (
+
+        {/* BUYER: pickup code, shown once the order is ready */}
+        {isBuyer && !isDelivery && order.pickup_code && order.fulfillment_status === "ready_for_pickup" && (
           <div className="p-4 rounded mb-4" style={{ background: "var(--primary-soft)", border: "1px solid var(--primary-soft-border)" }}>
             <div className="text-xs font-semibold uppercase tracking-wide mb-1" style={{ color: "var(--primary)" }}>
               Show this code to the seller when you collect your order
@@ -2580,12 +2829,12 @@ function OrderDetail({ orderId, goto, user }) {
           </div>
         )}
 
-        {/* Buyer confirms a delivery once it arrives */}
-        {isBuyer && order.fulfillment_method === "delivery" && order.fulfillment_status === "dispatched" && (
+        {/* BUYER: confirm a delivery once it arrives */}
+        {isBuyer && isDelivery && order.fulfillment_status === "dispatched" && (
           <div className="space-y-3 mt-4 p-4 rounded-lg border" style={{ borderColor: "var(--primary-soft-border)", background: "var(--primary-soft)" }}>
-            <h4 className="font-bold text-sm" style={{ color: "var(--primary-dark)" }}>Your order is on the way</h4>
+            <h4 className="font-bold text-sm" style={{ color: "var(--primary-dark)" }}>Has your order arrived?</h4>
             <p className="text-xs" style={{ color: "var(--primary-dark)" }}>
-              When the goods arrive, confirm here to complete the order.
+              Check the goods, then confirm here to complete the order.
             </p>
             <Button className="agri-btn-block" icon={CheckCircle2} disabled={working} onClick={confirmReceipt}>
               {working ? "Confirming…" : "Confirm delivery received"}
@@ -2593,21 +2842,12 @@ function OrderDetail({ orderId, goto, user }) {
           </div>
         )}
 
-        {/* Buyer waiting on the seller */}
-        {isBuyer && order.fulfillment_status === "awaiting_seller" && (
-          <div className="p-3 rounded text-sm flex items-center gap-2 mt-4"
-               style={{ background: "var(--surface-alt)", color: "var(--text-muted)" }}>
-            <Clock size={16} />
-            Waiting for the seller to {order.fulfillment_method === "delivery" ? "dispatch" : "prepare"} your order.
-          </div>
-        )}
-
-        {/* Delivered status */}
+        {/* Completed */}
         {order.fulfillment_status === "delivered" && (
           <div className="p-3 rounded text-sm flex items-center gap-2 mt-4"
                style={{ background: "var(--primary-soft)", border: "1px solid var(--primary-soft-border)", color: "var(--primary-dark)" }}>
             <CheckCircle2 size={16} />
-            Delivered {fmtDate(order.delivered_at)}
+            {isDelivery ? "Delivered" : "Collected"} {fmtDate(order.delivered_at)}
           </div>
         )}
 
@@ -3930,13 +4170,11 @@ function Marketplace({
 /* ============================================================================
    ORDERS
    ========================================================================== */
-function Orders({ goto, user }) {
+function Orders({ goto }) {
   const { push } = useToast();
-  const { confirm } = useModal();
   const [filter, setFilter] = useState("all");
   const [rows, setRows] = useState([]);
   const [loading, setLoading] = useState(true);
-  const [working, setWorking] = useState(null);
 
   // Everyone sees both sides: orders they placed (as buyer) and orders for
   // their own listings (as seller). Each row says which via `myRole`.
@@ -3957,30 +4195,9 @@ function Orders({ goto, user }) {
 
   useEffect(() => { load(); }, [load]);
 
-  const advance = async (row, action) => {
-    const label = action === "ready_for_pickup" ? "ready for pickup" : "dispatched";
-    const ok = await confirm({
-      tone: "info",
-      title: `Mark as ${label}?`,
-      body: action === "ready_for_pickup"
-        ? "The buyer will see a pickup code to show you on collection."
-        : "The buyer will be notified that the order is on the way.",
-      confirmLabel: `Mark ${label}`,
-      cancelLabel: "Cancel",
-    });
-    if (!ok) return;
-
-    setWorking(row.rawId);
-    try {
-      await sellerAdvance(row.rawId, action);
-      push(`Order marked as ${label}`, "green");
-      load();
-    } catch (err) {
-      push(err.message || "Failed to update order", "red");
-    } finally {
-      setWorking(null);
-    }
-  };
+  // Preparing an order needs pickup or delivery details, so the quick
+  // actions open the order page where the seller fills them in.
+  const openOrder = (row) => goto("order-detail", { orderId: row.rawId });
 
   const fulfillmentLabel = (s) => ({
     awaiting_seller: "Awaiting seller",
@@ -4093,22 +4310,9 @@ function Orders({ goto, user }) {
                         )}
                       </td>
                       <td onClick={(e) => e.stopPropagation()}>
-                        {needsAction && o.fulfillmentMethod === "pickup" && (
-                          <Button
-                            size="sm"
-                            disabled={working === o.rawId}
-                            onClick={() => advance(o, "ready_for_pickup")}
-                          >
-                            Ready for pickup
-                          </Button>
-                        )}
-                        {needsAction && o.fulfillmentMethod === "delivery" && (
-                          <Button
-                            size="sm"
-                            disabled={working === o.rawId}
-                            onClick={() => advance(o, "dispatched")}
-                          >
-                            Dispatch
+                        {needsAction && (
+                          <Button size="sm" onClick={() => openOrder(o)}>
+                            {o.fulfillmentMethod === "delivery" ? "Arrange delivery" : "Set pickup point"}
                           </Button>
                         )}
                       </td>
