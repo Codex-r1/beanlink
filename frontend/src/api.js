@@ -128,9 +128,6 @@ export const getOrder = (id) => request(`/orders/${id}`);
 export const setFulfillment = (id, payload) =>
   request(`/orders/${id}/fulfillment`, { method: "PATCH", body: payload });
 
-export const sellerAdvance = (id, action) =>
-  request(`/orders/${id}/seller-advance`, { method: "PATCH", body: { action } });
-
 export const buyerConfirm = (id, pickup_code) =>
   request(`/orders/${id}/confirm-receipt`, { method: "PATCH", body: { pickup_code } });
 export const adminGetStats = () => request("/admin/stats");
@@ -188,8 +185,8 @@ export const adminResolveReport = (id, action, reason) =>
     body: { action, reason },
   });
   export async function sellerAdvance(txnId, action, details = {}) {
-  return request(`/orders/${txnId}/advance`, {      // keep your existing URL
-    method: "POST",                                  // and method
+  return request(`/orders/${txnId}/advance`, {     
+    method: "POST",                                  
     body: JSON.stringify({ action, ...details }),
   });
 }
