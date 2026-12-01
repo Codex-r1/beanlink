@@ -184,9 +184,5 @@ export const adminResolveReport = (id, action, reason) =>
     method: "PATCH",
     body: { action, reason },
   });
-  export async function sellerAdvance(txnId, action, details = {}) {
-  return request(`/orders/${txnId}/advance`, {     
-    method: "POST",                                  
-    body: JSON.stringify({ action, ...details }),
-  });
-}
+ export const sellerAdvance = (id, action, details = {}) =>
+  request(`/orders/${id}/seller-advance`, { method: "PATCH", body: { action, ...details } });
